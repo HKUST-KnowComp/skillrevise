@@ -1,0 +1,13 @@
+SkillRevise release notice
+==========================
+
+The MIT License in this repository applies to the SkillRevise software and
+project-authored documentation unless a file states otherwise.
+
+The benchmark task material under `data/` is derived from third-party benchmark
+releases. Those materials remain subject to their original licenses, notices,
+and terms; their inclusion here does not relicense them under SkillRevise's MIT
+License. See `data/SOURCES.md` for provenance and release boundaries.
+
+Model names, benchmark names, and other trademarks belong to their respective
+owners.

@@ -1,0 +1,58 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install package and test dependencies
+        run: python -m pip install -e ".[dev,benchmarks]"
+      - name: Run unit tests
+        run: python -m pytest -q
+      - name: Build clean Python distributions
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install build
+          python -m build
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          wheel = next(Path("dist").glob("*.whl"))
+          sdist = next(Path("dist").glob("*.tar.gz"))
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_names = archive.namelist()
+          with tarfile.open(sdist) as archive:
+              sdist_names = archive.getnames()
+          def forbidden(name: str) -> bool:
+              parts = set(PurePosixPath(name).parts)
+              return bool(parts & {"__pycache__", "data", "tests", ".github"}) or name.endswith(
+                  (".pyc", ".pyo")
+              )
+
+          assert not any(forbidden(name) for name in wheel_names)
+          assert not any(forbidden(name) for name in sdist_names)
+          assert any(name.endswith("/NOTICE") for name in wheel_names)
+          assert any("/docs/reproducibility.md" in name for name in sdist_names)
+          assert any("/docs/assets/cross_model_transfer.jpg" in name for name in sdist_names)
+          PY
+          python -m venv /tmp/skillrevise-wheel-test
+          /tmp/skillrevise-wheel-test/bin/python -m pip install --no-index --no-deps dist/*.whl
+          (cd /tmp && /tmp/skillrevise-wheel-test/bin/python -c "import skillrevise; from skillrevise.cli import main")

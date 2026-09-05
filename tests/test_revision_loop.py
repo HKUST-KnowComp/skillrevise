@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import pytest
+
 
 # Revision loop behavior
 
 from skillrevise.core.agents import MockAgentAdapter
 from skillrevise.method.authoring import TemplateSkillAuthor
 from skillrevise.method.diagnosis import HeuristicDiagnoser, NoOpDiagnoser
+from skillrevise.core.io import to_jsonable
 from skillrevise.core.loop import HarnessLoop
+from skillrevise.core.controls import UnstructuredRepeatedRevisionLoop
 from skillrevise.core.models import (
     DiagnosisEvidence,
     DiagnosisReport,
@@ -19,7 +23,11 @@ from skillrevise.core.models import (
     TrajectoryEvent,
     UtilityBreakdown,
 )
-from skillrevise.method.principles import PrincipleAbsorber, PrincipleBank
+from skillrevise.method.principles import (
+    LEGACY_HEURISTIC_ABSORPTION_MODE,
+    PrincipleAbsorber,
+    PrincipleBank,
+)
 from skillrevise.method.revision import HeuristicRevisionEngine
 from skillrevise.core.runner import PairedRunner
 
@@ -53,6 +61,7 @@ def build_loop(max_revisions: int = 1) -> HarnessLoop:
         diagnoser=HeuristicDiagnoser(),
         reviser=HeuristicRevisionEngine(),
         max_revisions=max_revisions,
+        terminal_on_success=False,
     )
 
 
@@ -77,7 +86,10 @@ def test_revision_loop_can_absorb_accepted_repair_principle() -> None:
         diagnoser=HeuristicDiagnoser(),
         reviser=HeuristicRevisionEngine(),
         max_revisions=1,
-        principle_absorber=PrincipleAbsorber(bank),
+        principle_absorber=PrincipleAbsorber(
+            bank,
+            abstraction_mode=LEGACY_HEURISTIC_ABSORPTION_MODE,
+        ),
     )
 
     result = loop.run_task(task)
@@ -102,6 +114,7 @@ class EvidenceDiagnoser:
             causal_judgment="The skill partially solves the task but regresses against no-skill.",
             rewrite_targets=["Tighten verifier-visible graph checks."],
             summary="Partial repair evidence.",
+            revision_warranted=True,
         )
 
 
@@ -119,7 +132,7 @@ class BaselineRegressionAdapter:
             steps = 28
             latency = 100.0
         elif skill is not None:
-            reward = 0.667
+            reward = 0.75
             tokens = 1400
             tool_calls = 8
             steps = 16
@@ -150,7 +163,10 @@ def test_absorption_blocks_revision_that_still_regresses_against_no_skill() -> N
         diagnoser=EvidenceDiagnoser(),
         reviser=FixedReviser(),
         max_revisions=1,
-        principle_absorber=PrincipleAbsorber(bank),
+        principle_absorber=PrincipleAbsorber(
+            bank,
+            abstraction_mode=LEGACY_HEURISTIC_ABSORPTION_MODE,
+        ),
     )
 
     result = loop.run_task(task)
@@ -204,10 +220,17 @@ class AlwaysDiagnoser:
     def diagnose(self, task, skill, evaluation):
         return DiagnosisReport(
             labels=[FailureType.WRONG_ABSTRACTION_LEVEL],
-            evidence=[],
+            evidence=[
+                DiagnosisEvidence(
+                    source="trace",
+                    snippet="The evaluated skill did not satisfy the task.",
+                    reason="A measured failure supports a skill-level repair.",
+                )
+            ],
             causal_judgment="invalid run",
             rewrite_targets=["would revise"],
             summary="invalid",
+            revision_warranted=True,
         )
 
 
@@ -239,10 +262,17 @@ class AlwaysLabelsDiagnoser:
     def diagnose(self, task, skill, evaluation):
         return DiagnosisReport(
             labels=[FailureType.CONTEXT_POLLUTION],
-            evidence=[],
+            evidence=[
+                DiagnosisEvidence(
+                    source="trace",
+                    snippet="The skill used more context than necessary.",
+                    reason="The observed overhead supports a concise revision.",
+                )
+            ],
             causal_judgment="Successful skill is slightly verbose but not failing.",
             rewrite_targets=["Trim wording."],
             summary="non-blocking",
+            revision_warranted=True,
         )
 
 
@@ -260,7 +290,44 @@ def test_invalid_benchmark_reward_stops_before_revision() -> None:
 
     assert len(result.iterations) == 1
     assert result.iterations[0].revision is None
+    assert result.iterations[0].revision_decision == "abstain"
+    assert result.iterations[0].abstention_reason == "invalid_evaluation_for_revision"
     assert "no valid benchmark reward" in result.selected_evaluation.utility.notes[0]
+
+
+def test_invalid_success_signal_does_not_trigger_terminal_success() -> None:
+    class InvalidSuccessAdapter:
+        def run(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
+            return ExecutionTrace(
+                run_id="invalid-success",
+                task_id=task.task_id,
+                skill_version=None if skill is None else skill.version,
+                success=True,
+                status="success",
+                started_at="2026-05-04T00:00:00Z",
+                ended_at="2026-05-04T00:00:01Z",
+                tokens=100,
+                tool_calls=1,
+                steps=1,
+                latency_seconds=1.0,
+                outcome_summary="unverified success",
+                events=[TrajectoryEvent(step_index=1, kind="agent", summary="ran")],
+                metadata={"evaluation_valid": False},
+            )
+
+    task = make_task("invalid-success", "tests/test.py", "pytest")
+    loop = HarnessLoop(
+        author=TemplateSkillAuthor(),
+        runner=PairedRunner(InvalidSuccessAdapter()),
+        diagnoser=AlwaysDiagnoser(),
+        reviser=ExplodingReviser(),
+        max_revisions=1,
+    )
+
+    result = loop.run_task(task)
+
+    assert result.iterations[0].revision_decision == "abstain"
+    assert result.iterations[0].abstention_reason == "invalid_evaluation_for_revision"
 
 
 def test_no_diagnosis_ablation_can_still_trigger_revision() -> None:
@@ -278,6 +345,8 @@ def test_no_diagnosis_ablation_can_still_trigger_revision() -> None:
 
     assert result.iterations[0].diagnosis.labels == []
     assert result.iterations[0].revision is not None
+    assert result.iterations[0].revision_decision == "revise"
+    assert result.iterations[0].abstention_reason is None
     assert result.iterations[1].skill.version == "v1"
 
 
@@ -297,6 +366,27 @@ def test_successful_skill_is_not_revised_for_nonblocking_labels() -> None:
     assert result.selected_skill.version == "v0"
     assert result.selected_evaluation.with_skill.success is True
     assert result.iterations[0].revision is None
+    assert result.iterations[0].revision_decision == "stop"
+    assert result.iterations[0].abstention_reason == "terminal_success"
+
+
+def test_terminal_on_success_can_be_disabled() -> None:
+    task = make_task("success-explore", "tests/test.py", "pytest")
+    loop = HarnessLoop(
+        author=TemplateSkillAuthor(),
+        runner=PairedRunner(SuccessfulAdapter()),
+        diagnoser=AlwaysLabelsDiagnoser(),
+        reviser=BumpingReviser(),
+        max_revisions=1,
+        terminal_on_success=False,
+    )
+
+    result = loop.run_task(task)
+
+    assert [iteration.skill.version for iteration in result.iterations] == ["v0", "v1"]
+    assert result.iterations[0].revision_decision == "revise"
+    assert result.iterations[0].revision is not None
+    assert result.selected_skill.version == "v0"
 
 
 class FlakyEvaluationAdapter:
@@ -368,6 +458,75 @@ def test_runner_marks_evaluation_failed_after_retry_exhaustion() -> None:
     assert "no valid benchmark reward" in evaluation.utility.notes[0]
 
 
+class RepeatCountingAdapter:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    def run(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
+        label = "no-skill" if skill is None else skill.version
+        call_index = 1 + sum(1 for prior_label, _ in self.calls if prior_label == label)
+        self.calls.append((label, call_index))
+        return ExecutionTrace(
+            run_id=f"{label}-{call_index}",
+            task_id=task.task_id,
+            skill_version=None if skill is None else skill.version,
+            success=skill is not None,
+            status="success" if skill is not None else "failure",
+            started_at="2026-05-04T00:00:00Z",
+            ended_at="2026-05-04T00:00:01Z",
+            tokens=10,
+            tool_calls=1,
+            steps=1,
+            latency_seconds=1.0,
+            outcome_summary=label,
+            events=[TrajectoryEvent(step_index=1, kind="agent", summary=label)],
+            metadata={"reward": 1.0 if skill is not None else 0.0},
+        )
+
+
+def test_runner_uses_a_fresh_baseline_for_each_repeat() -> None:
+    task = make_task("repeat", "tests/test.py", "pytest")
+    skill = Skill("test", "test", "test", ["test"], [], version="v0")
+    adapter = RepeatCountingAdapter()
+    runner = PairedRunner(adapter)
+
+    runner.start_repeat(0)
+    first = runner.evaluate(task, skill)
+    runner.start_repeat(1)
+    second = runner.evaluate(task, skill)
+
+    assert first.no_skill.run_id == "no-skill-1"
+    assert second.no_skill.run_id == "no-skill-2"
+    assert first.no_skill.metadata["repeat_index"] == 0
+    assert first.with_skill.metadata["repeat_index"] == 0
+    assert second.no_skill.metadata["repeat_index"] == 1
+    assert second.with_skill.metadata["repeat_index"] == 1
+
+
+class FlakyBaselineAdapter:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def run(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
+        assert skill is None
+        self.calls += 1
+        if self.calls == 1:
+            return make_retry_trace(task, skill, status="failure", reward=None, tool_calls=0, events=0)
+        return make_retry_trace(task, skill, status="failure", reward=0.0, tool_calls=1, events=1)
+
+
+def test_evaluate_baseline_uses_the_same_retry_policy_as_paired_runs() -> None:
+    task = make_task("baseline-retry", "tests/test.py", "pytest")
+    adapter = FlakyBaselineAdapter()
+    runner = PairedRunner(adapter, max_evaluation_attempts=3)
+
+    trace = runner.evaluate_baseline(task)
+
+    assert adapter.calls == 2
+    assert trace.metadata["evaluation_retry_attempts"] == 2
+    assert trace.metadata["evaluation_retry_recovered"] is True
+
+
 class FlatRewardAdapter:
     def run(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
         return ExecutionTrace(
@@ -379,10 +538,31 @@ class FlatRewardAdapter:
             started_at="2026-05-04T00:00:00Z",
             ended_at="2026-05-04T00:00:01Z",
             tokens=0,
+            tool_calls=1,
+            steps=1,
+            latency_seconds=1.0,
+            outcome_summary="flat reward",
+            events=[TrajectoryEvent(step_index=1, kind="tool", summary="attempted task")],
+            metadata={"reward": 0.0},
+        )
+
+
+class EmptyMeasuredTraceAdapter:
+    def run(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
+        return ExecutionTrace(
+            run_id="empty-measured",
+            task_id=task.task_id,
+            skill_version=None if skill is None else skill.version,
+            success=False,
+            status="failure",
+            started_at="2026-05-04T00:00:00Z",
+            ended_at="2026-05-04T00:00:01Z",
+            tokens=0,
             tool_calls=0,
             steps=0,
             latency_seconds=1.0,
-            outcome_summary="flat reward",
+            outcome_summary="empty trace",
+            events=[],
             metadata={"reward": 0.0},
         )
 
@@ -414,6 +594,101 @@ class BumpingReviser:
         return RevisionCandidate(parent_version=skill.version, revised_skill=revised, rationale="test")
 
 
+class FeedbackCapturingBumpingReviser(BumpingReviser):
+    def __init__(self) -> None:
+        self.diagnoses = []
+
+    def revise(self, task, skill, diagnosis):
+        self.diagnoses.append(diagnosis)
+        return super().revise(task, skill, diagnosis)
+
+
+def test_unstructured_control_runs_fixed_budget_and_returns_terminal_candidate() -> None:
+    task = make_task("unstructured", "tests/test.py", "pytest")
+    reviser = FeedbackCapturingBumpingReviser()
+    loop = UnstructuredRepeatedRevisionLoop(
+        author=TemplateSkillAuthor(),
+        runner=PairedRunner(FlatRewardAdapter()),
+        reviser=reviser,
+        max_revisions=3,
+    )
+
+    result = loop.run_task(task)
+
+    assert [iteration.skill.version for iteration in result.iterations] == ["v0", "v1", "v2", "v3"]
+    assert result.selected_skill.version == "v3"
+    assert result.iterations[-1].abstention_reason == "revision_budget_exhausted"
+    assert len(reviser.diagnoses) == 3
+    assert all(not diagnosis.labels for diagnosis in reviser.diagnoses)
+    assert all(not diagnosis.rewrite_targets for diagnosis in reviser.diagnoses)
+    assert all(diagnosis.evidence[0].source == "benchmark" for diagnosis in reviser.diagnoses)
+
+
+def test_unstructured_control_exposes_verifier_summary_and_evidence() -> None:
+    evaluation = PairedEvaluation(
+        task=make_task("feedback", "tests/test.py", "pytest"),
+        skill=TemplateSkillAuthor().author(make_task("feedback", "tests/test.py", "pytest")),
+        no_skill=FlatRewardAdapter().run(make_task("feedback", "tests/test.py", "pytest"), None),
+        with_skill=ExecutionTrace(
+            run_id="feedback",
+            task_id="feedback",
+            skill_version="v0",
+            success=False,
+            status="failure",
+            started_at="2026-05-04T00:00:00Z",
+            ended_at="2026-05-04T00:00:01Z",
+            tokens=1,
+            tool_calls=1,
+            steps=1,
+            latency_seconds=1.0,
+            outcome_summary="failed",
+            events=[
+                TrajectoryEvent(
+                    step_index=1,
+                    kind="verifier",
+                    summary="public assertion failed",
+                    evidence="observed value had the wrong schema",
+                )
+            ],
+            metadata={"reward": 0.0},
+        ),
+            utility=UtilityBreakdown(
+                success_gain=0.0,
+                token_gain=0.0,
+                tool_gain=0.0,
+                step_gain=0.0,
+                latency_gain=0.0,
+                efficiency_gain=0.0,
+            transfer_gain=0.0,
+            interference_cost=0.0,
+            overall_score=0.0,
+        ),
+    )
+
+    report = UnstructuredRepeatedRevisionLoop._direct_feedback(evaluation)
+
+    assert report.evidence[0].source == "verifier"
+    assert report.evidence[0].snippet == (
+        "public assertion failed\nobserved value had the wrong schema"
+    )
+
+
+def test_unstructured_control_abstains_on_empty_measured_trace() -> None:
+    task = make_task("unstructured-invalid", "tests/test.py", "pytest")
+    loop = UnstructuredRepeatedRevisionLoop(
+        author=TemplateSkillAuthor(),
+        runner=PairedRunner(EmptyMeasuredTraceAdapter(), max_evaluation_attempts=1),
+        reviser=ExplodingReviser(),
+        max_revisions=3,
+    )
+
+    result = loop.run_task(task)
+
+    assert len(result.iterations) == 1
+    assert result.iterations[0].revision_decision == "abstain"
+    assert result.iterations[0].abstention_reason == "invalid_evaluation_for_unstructured_revision"
+
+
 def test_rejected_revision_evaluation_is_recorded() -> None:
     task = make_task("flat", "tests/test.py", "pytest")
     loop = HarnessLoop(
@@ -430,9 +705,17 @@ def test_rejected_revision_evaluation_is_recorded() -> None:
     assert result.selected_skill.version == "v0"
     assert result.iterations[0].revision is not None
     assert result.iterations[1].revision is None
+    assert result.iterations[0].revision_decision == "revise"
+    assert result.iterations[0].abstention_reason is None
+    assert result.iterations[1].revision_decision == "stop"
+    assert result.iterations[1].abstention_reason == "revision_budget_exhausted"
+
+    serialized = to_jsonable(result.iterations[1])
+    assert serialized["revision_decision"] == "stop"
+    assert serialized["abstention_reason"] == "revision_budget_exhausted"
 
 
-def test_can_explore_after_rejected_revision_without_selecting_it() -> None:
+def test_default_search_follows_rejected_candidate_without_selecting_it() -> None:
     task = make_task("flat-explore", "tests/test.py", "pytest")
     loop = HarnessLoop(
         author=TemplateSkillAuthor(),
@@ -440,7 +723,6 @@ def test_can_explore_after_rejected_revision_without_selecting_it() -> None:
         diagnoser=AlwaysDiagnoser(),
         reviser=BumpingReviser(),
         max_revisions=2,
-        continue_after_non_improving_revision=True,
     )
 
     result = loop.run_task(task)
@@ -450,6 +732,18 @@ def test_can_explore_after_rejected_revision_without_selecting_it() -> None:
     assert result.iterations[0].revision is not None
     assert result.iterations[1].revision is not None
     assert result.iterations[2].revision is None
+
+
+def test_legacy_continue_flag_cannot_silently_change_camera_ready_search() -> None:
+    with pytest.raises(ValueError, match="always advances the search state"):
+        HarnessLoop(
+            author=TemplateSkillAuthor(),
+            runner=PairedRunner(FlatRewardAdapter()),
+            diagnoser=AlwaysDiagnoser(),
+            reviser=BumpingReviser(),
+            max_revisions=2,
+            continue_after_non_improving_revision=False,
+        )
 
 
 def test_empty_timeout_trace_does_not_win_token_tiebreak() -> None:
@@ -480,6 +774,170 @@ def test_empty_timeout_trace_does_not_win_token_tiebreak() -> None:
     assert loop._is_better(normal_failure, empty_timeout)
 
 
+def test_valid_utility_tie_keeps_incumbent_even_if_candidate_succeeds() -> None:
+    task = make_task("strict-tie", "tests/test.py", "pytest")
+    loop = build_loop()
+    incumbent = make_paired_evaluation(
+        task,
+        version="v0",
+        tokens=500,
+        tool_calls=4,
+        steps=8,
+        reward=0.0,
+        timed_out=False,
+        events=1,
+        overall_score=0.25,
+    )
+    candidate = make_paired_evaluation(
+        task,
+        version="v1",
+        tokens=100,
+        tool_calls=1,
+        steps=2,
+        reward=1.0,
+        timed_out=False,
+        events=1,
+        success=True,
+        overall_score=0.25,
+    )
+
+    assert not loop._is_better(candidate, incumbent)
+
+
+def test_invalid_candidate_cannot_win_with_higher_reported_utility() -> None:
+    task = make_task("invalid-selection", "tests/test.py", "pytest")
+    loop = build_loop()
+    incumbent = make_paired_evaluation(
+        task,
+        version="v0",
+        tokens=500,
+        tool_calls=4,
+        steps=8,
+        reward=0.0,
+        timed_out=False,
+        events=1,
+        overall_score=0.0,
+    )
+    candidate = make_paired_evaluation(
+        task,
+        version="v1",
+        tokens=0,
+        tool_calls=0,
+        steps=0,
+        reward=None,
+        timed_out=True,
+        events=0,
+        overall_score=99.0,
+    )
+
+    assert not loop._is_better(candidate, incumbent)
+
+
+def test_diagnosis_gate_requires_labels_evidence_and_causal_judgment() -> None:
+    task = make_task("diagnosis-gate", "tests/test.py", "pytest")
+    loop = build_loop()
+    evaluation = make_paired_evaluation(
+        task,
+        version="v0",
+        tokens=500,
+        tool_calls=4,
+        steps=8,
+        reward=0.0,
+        timed_out=False,
+        events=1,
+    )
+    evidence = [
+        DiagnosisEvidence(
+            source="trace",
+            snippet="A measured failure occurred.",
+            reason="The observed behavior supports a repair.",
+        )
+    ]
+
+    incomplete_reports = [
+        (
+            DiagnosisReport([], evidence, "measured cause", ["repair"], "missing labels", True),
+            "diagnosis_gate_missing:labels",
+        ),
+        (
+            DiagnosisReport(
+                [FailureType.FALSE_CERTAINTY], [], "measured cause", ["repair"], "missing evidence", True
+            ),
+            "diagnosis_gate_missing:evidence",
+        ),
+        (
+            DiagnosisReport(
+                [FailureType.FALSE_CERTAINTY], evidence, "  ", ["repair"], "missing cause", True
+            ),
+            "diagnosis_gate_missing:causal_judgment",
+        ),
+        (
+            DiagnosisReport(
+                [FailureType.FALSE_CERTAINTY],
+                [
+                    DiagnosisEvidence(
+                        source="llm_metadata",
+                        snippet="latency_seconds=0.5",
+                        reason="The diagnosis call completed.",
+                    )
+                ],
+                "measured cause",
+                ["repair"],
+                "missing execution evidence",
+                True,
+            ),
+            "diagnosis_gate_missing:execution_evidence",
+        ),
+    ]
+
+    for report, expected_reason in incomplete_reports:
+        assert loop._revision_decision(evaluation, report) == ("abstain", expected_reason)
+
+    complete = DiagnosisReport(
+        [FailureType.FALSE_CERTAINTY],
+        evidence,
+        "The trace shows an unsupported terminal claim.",
+        ["Require verifier evidence."],
+        "Complete diagnosis.",
+        True,
+    )
+    assert loop._revision_decision(evaluation, complete) == ("revise", None)
+
+
+def test_diagnosis_gate_abstains_when_skill_level_revision_is_not_warranted() -> None:
+    task = make_task("diagnosis-negative", "tests/test.py", "pytest")
+    loop = build_loop()
+    evaluation = make_paired_evaluation(
+        task,
+        version="v0",
+        tokens=500,
+        tool_calls=4,
+        steps=8,
+        reward=0.0,
+        timed_out=False,
+        events=1,
+    )
+    report = DiagnosisReport(
+        labels=[FailureType.ENVIRONMENT_MISMATCH],
+        evidence=[
+            DiagnosisEvidence(
+                source="trace",
+                snippet="External service was unavailable.",
+                reason="The failure is environmental rather than caused by the skill.",
+            )
+        ],
+        causal_judgment="The failure is not attributable to a repairable skill-level defect.",
+        rewrite_targets=[],
+        summary="Abstain from revision.",
+        revision_warranted=False,
+    )
+
+    assert loop._revision_decision(evaluation, report) == (
+        "abstain",
+        "diagnosis_gate_revision_not_warranted",
+    )
+
+
 def make_paired_evaluation(
     task: TaskSpec,
     *,
@@ -490,6 +948,8 @@ def make_paired_evaluation(
     reward: float | None,
     timed_out: bool,
     events: int,
+    success: bool = False,
+    overall_score: float = 0.0,
 ) -> PairedEvaluation:
     skill = Skill(
         name="test",
@@ -503,8 +963,8 @@ def make_paired_evaluation(
         run_id=version,
         task_id=task.task_id,
         skill_version=version,
-        success=False,
-        status="timeout" if timed_out else "failure",
+        success=success,
+        status="timeout" if timed_out else ("success" if success else "failure"),
         started_at="2026-05-04T00:00:00Z",
         ended_at="2026-05-04T00:00:01Z",
         tokens=tokens,
@@ -532,7 +992,7 @@ def make_paired_evaluation(
             efficiency_gain=0.0,
             transfer_gain=0.0,
             interference_cost=0.0,
-            overall_score=0.0,
+            overall_score=overall_score,
         ),
     )
 

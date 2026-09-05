@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,9 +8,43 @@ version = "0.1.0"
 description = "Execution-grounded harness for revising LLM-authored agent skills."
 readme = "README.md"
 requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+  {name = "Yuxuan Liu"},
+  {name = "Zhaochen Su"},
+  {name = "Lingyun Xie"},
+  {name = "Yuhao Zhang"},
+  {name = "Qing Zong"},
+  {name = "Jiahe Guo"},
+  {name = "Zhongwei Xie"},
+  {name = "Yiyan Ji"},
+  {name = "Yauwai Yim"},
+  {name = "Hongyu Luo"},
+  {name = "Xiyu Ren"},
+  {name = "Ruan Chenyu"},
+  {name = "Haoran Li"},
+  {name = "Yangqiu Song"},
+]
+keywords = ["llm-agents", "agent-skills", "skill-revision", "evaluation"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
 dependencies = [
   "tomli>=2.0; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/HKUST-KnowComp/skillrevise"
+Repository = "https://github.com/HKUST-KnowComp/skillrevise.git"
+Issues = "https://github.com/HKUST-KnowComp/skillrevise/issues"
+Paper = "https://arxiv.org/abs/2606.01139"
 
 [project.optional-dependencies]
 dev = [
@@ -27,6 +61,7 @@ benchmarks = [
 [project.scripts]
 skillrevise = "skillrevise.cli:main"
 skillrevise-convert-skillsbench = "skillrevise.benchmarks.convert_skillsbench:main"
+skillrevise-check-split = "skillrevise.benchmarks.calibration:main"
 skillrevise-llm = "skillrevise.llm.command:main"
 
 [tool.setuptools.packages.find]

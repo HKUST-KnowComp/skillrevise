@@ -21,10 +21,32 @@ class PairedRunner:
     ) -> None:
         self.adapter = adapter
         self.weights = weights or UtilityWeights()
-        self._baseline_cache: dict[str, ExecutionTrace] = dict(baseline_traces or {})
+        self._provided_baseline_traces: dict[str, ExecutionTrace] = dict(baseline_traces or {})
+        self._baseline_cache: dict[str, ExecutionTrace] = dict(self._provided_baseline_traces)
+        self._repeat_index = 0
         if max_evaluation_attempts is None:
             max_evaluation_attempts = _env_int("SKILL_REVISE_EVALUATION_RETRY_ATTEMPTS", 3)
         self.max_evaluation_attempts = max(1, int(max_evaluation_attempts))
+
+    def start_repeat(self, repeat_index: int) -> None:
+        """Start an independent repeat with a fresh dynamically evaluated baseline cache.
+
+        A provided baseline run is scoped to repeat zero.  CLI validation rejects
+        combining an imported baseline with multiple repeats; this guard keeps the
+        runner safe for direct programmatic use as well.
+        """
+
+        if repeat_index < 0:
+            raise ValueError("repeat_index must be non-negative")
+        if repeat_index > 0 and self._provided_baseline_traces:
+            raise ValueError("Imported baseline traces cannot be reused across repeats.")
+        self._repeat_index = repeat_index
+        self._baseline_cache = dict(self._provided_baseline_traces) if repeat_index == 0 else {}
+
+    def evaluate_baseline(self, task: TaskSpec) -> ExecutionTrace:
+        """Evaluate or retrieve the repeat-local no-skill trace with normal retries."""
+
+        return self._baseline_for(task)
 
     def evaluate(
         self,
@@ -33,16 +55,11 @@ class PairedRunner:
         *,
         transfer_tasks: Sequence[TaskSpec] | None = None,
     ) -> PairedEvaluation:
-        baseline = self._baseline_cache.get(task.task_id)
-        if baseline is None:
-            baseline = self._run_with_retries(task, None)
-            self._baseline_cache[task.task_id] = baseline
-        no_skill = baseline
+        no_skill = self._baseline_for(task)
         with_skill = self._run_with_retries(task, skill)
 
         transfer_gain = 0.0
-        pair_is_valid = trace_outcome_score(no_skill) is not None and trace_outcome_score(with_skill) is not None
-        interference_rate = 1.0 if pair_is_valid and no_skill.success and not with_skill.success else 0.0
+        interference_rate = 0.0
         transfer_summary: dict[str, float] = {}
         if transfer_tasks:
             transfer_gain, transfer_interference = self.evaluate_family(skill, transfer_tasks)
@@ -75,11 +92,7 @@ class PairedRunner:
         success_gains: list[float] = []
         interference = 0
         for task in tasks:
-            baseline = self._baseline_cache.get(task.task_id)
-            if baseline is None:
-                baseline = self._run_with_retries(task, None)
-                self._baseline_cache[task.task_id] = baseline
-            no_skill = baseline
+            no_skill = self._baseline_for(task)
             with_skill = self._run_with_retries(task, skill)
             no_skill_score = trace_outcome_score(no_skill)
             with_skill_score = trace_outcome_score(with_skill)
@@ -94,11 +107,26 @@ class PairedRunner:
         interference_rate = interference / len(success_gains)
         return avg_transfer, interference_rate
 
+    def _baseline_for(self, task: TaskSpec) -> ExecutionTrace:
+        baseline = self._baseline_cache.get(task.task_id)
+        if baseline is None:
+            baseline = self._run_with_retries(task, None)
+            self._baseline_cache[task.task_id] = baseline
+        baseline_repeat = baseline.metadata.get("repeat_index")
+        if baseline_repeat is not None and baseline_repeat != self._repeat_index:
+            raise ValueError(
+                f"Baseline for task {task.task_id!r} belongs to repeat {baseline_repeat}, "
+                f"not repeat {self._repeat_index}."
+            )
+        baseline.metadata.setdefault("repeat_index", self._repeat_index)
+        return baseline
+
     def _run_with_retries(self, task: TaskSpec, skill: Skill | None) -> ExecutionTrace:
         previous_attempts: list[dict[str, Any]] = []
         for attempt in range(1, self.max_evaluation_attempts + 1):
             trace = self.adapter.run(task, skill)
             retry_reasons = self._evaluation_retry_reasons(trace)
+            trace.metadata["repeat_index"] = self._repeat_index
             trace.metadata["evaluation_attempt"] = attempt
             trace.metadata["evaluation_retry_attempts"] = attempt
             trace.metadata["evaluation_retry_max_attempts"] = self.max_evaluation_attempts
@@ -109,6 +137,10 @@ class PairedRunner:
                     trace.metadata["evaluation_retry_recovered"] = True
                 return trace
             trace.metadata["evaluation_retry_reasons"] = retry_reasons
+            if trace.metadata.get("evaluation_retryable") is False:
+                trace.metadata["evaluation_retry_exhausted"] = True
+                self._mark_retry_exhausted(trace)
+                return trace
             if attempt >= self.max_evaluation_attempts:
                 trace.metadata["evaluation_retry_exhausted"] = True
                 self._mark_retry_exhausted(trace)

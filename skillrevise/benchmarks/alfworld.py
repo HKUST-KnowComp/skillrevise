@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from skillrevise.core.models import TaskSpec
+from skillrevise.core.io import require_unique_task_ids
 
 
 def _load_records(path: str | Path) -> list[dict[str, Any] | str]:
@@ -38,7 +39,7 @@ class ALFWorldTaskLoader:
             ]
             items = [self._record_to_task(record, index=index) for index, record in enumerate(records)]
         items.sort(key=lambda item: item.task_id)
-        return items
+        return require_unique_task_ids(items, source=str(source))
 
     def _record_to_task(self, record: dict[str, Any] | str, *, index: int) -> TaskSpec:
         if isinstance(record, str):

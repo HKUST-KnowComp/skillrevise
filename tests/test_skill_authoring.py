@@ -124,12 +124,13 @@ def test_diagnosis_turns_verifier_assertions_into_specific_rewrite_targets() -> 
         )(),
     )
 
-    assert "terminal-sentinel convention" in diagnosis.rewrite_targets[0]
-    assert 'to == "End"' in diagnosis.rewrite_targets[0]
-    assert any("post-write check" in target for target in diagnosis.rewrite_targets)
-    assert any('"End" not in node_ids' in target for target in diagnosis.rewrite_targets)
+    rendered_targets = " ".join(diagnosis.rewrite_targets)
+    assert "derive entry-node, terminal-target, and traversal conventions" in diagnosis.rewrite_targets[0]
+    assert "without copying hidden constants" in diagnosis.rewrite_targets[1]
     assert any("already-passing graph contracts" in target for target in diagnosis.rewrite_targets)
-    assert any("shape=diamond" in target for target in diagnosis.rewrite_targets)
+    assert "derive required per-node attributes" in rendered_targets
+    assert "shape=diamond" not in rendered_targets
+    assert '"End"' not in rendered_targets
 
 
 def test_prompt_builder_contains_authoring_prior_and_task_context() -> None:

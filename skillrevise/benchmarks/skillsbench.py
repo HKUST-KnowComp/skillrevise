@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from skillrevise.core.models import TaskSpec
+from skillrevise.core.io import require_unique_task_ids
 
 
 def _load_records(path: str | Path) -> list[dict[str, Any]]:
@@ -36,7 +37,7 @@ class SkillsBenchTaskLoader:
         records = _load_records(path)
         tasks = [self._to_task_spec(record, index) for index, record in enumerate(records)]
         tasks.sort(key=lambda item: item.task_id)
-        return tasks
+        return require_unique_task_ids(tasks, source=str(path))
 
     def _to_task_spec(self, record: dict[str, Any], index: int) -> TaskSpec:
         task_id = str(record.get("task_id") or record.get("id") or f"task-{index}")
@@ -68,11 +69,14 @@ class SkillsBenchTaskLoader:
             "repo_path",
             "commit",
             "verifier_command",
+            "verifier_protocol",
+            "verifier_reward_path",
             "timeout_seconds",
             "curated_skill_ids",
             "domain",
             "subdomain",
             "split",
+            "disable_sibling_transfer",
         )
         for key in passthrough_keys:
             if key in record and key not in metadata:
@@ -96,6 +100,7 @@ class SkillsBenchTaskLoader:
 
 
 def build_family_index(tasks: Sequence[TaskSpec]) -> dict[str, list[TaskSpec]]:
+    tasks = require_unique_task_ids(tasks)
     families: dict[str, list[TaskSpec]] = defaultdict(list)
     for task in tasks:
         families[task.family].append(task)
@@ -110,6 +115,8 @@ def select_sibling_tasks(
     *,
     max_tasks: int | None = None,
 ) -> list[TaskSpec]:
+    if task.metadata.get("disable_sibling_transfer") is True:
+        return []
     siblings = [candidate for candidate in family_index.get(task.family, []) if candidate.task_id != task.task_id]
     if max_tasks is not None:
         siblings = siblings[:max_tasks]

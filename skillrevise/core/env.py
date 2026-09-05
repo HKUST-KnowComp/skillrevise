@@ -30,7 +30,7 @@ def set_env_with_legacy(env: MutableMapping[str, str], name: str, value: str) ->
     env[name] = value
     legacy = legacy_env_name(name)
     if legacy != name:
-        env.setdefault(legacy, value)
+        env[legacy] = value
 
 
 def env_flag_enabled(env: Mapping[str, str], name: str) -> bool:

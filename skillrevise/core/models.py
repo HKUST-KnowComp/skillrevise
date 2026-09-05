@@ -6,6 +6,16 @@ from typing import Any
 
 
 class FailureType(str, Enum):
+    PATH = "path"
+    SCHEMA = "schema"
+    METHOD = "method"
+    ENVIRONMENT = "environment"
+    INCOMPLETE_EXECUTION = "incomplete_execution"
+    DATA_UNDERSTANDING = "data_understanding"
+    CONSTRAINT_VIOLATION = "constraint_violation"
+    VERIFICATION_GAP = "verification_gap"
+    EFFICIENCY_TIMEOUT = "efficiency_timeout"
+    OVERFIT_OR_HARDCODE = "overfit_or_hardcode"
     OVER_SPECIFICITY = "over_specificity"
     OVER_GENERALITY = "over_generality"
     WRONG_ABSTRACTION_LEVEL = "wrong_abstraction_level"
@@ -95,6 +105,7 @@ class UtilityBreakdown:
     interference_cost: float
     overall_score: float
     notes: list[str] = field(default_factory=list)
+    efficiency_credit: float = 0.0
 
 
 @dataclass
@@ -111,6 +122,7 @@ class DiagnosisReport:
     causal_judgment: str
     rewrite_targets: list[str]
     summary: str
+    revision_warranted: bool = False
 
 
 @dataclass
@@ -167,6 +179,8 @@ class HarnessIteration:
     evaluation: PairedEvaluation
     diagnosis: DiagnosisReport
     revision: RevisionCandidate | None = None
+    revision_decision: str = "not_recorded"
+    abstention_reason: str | None = None
 
 
 @dataclass

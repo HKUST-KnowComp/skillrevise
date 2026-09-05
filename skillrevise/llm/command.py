@@ -59,6 +59,27 @@ class LLMCommandConfig:
     anthropic_version: str = "2023-06-01"
 
 
+def public_config_receipt(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Return the effective bundled-backend settings without credentials or endpoint text."""
+
+    config_env = _with_local_config(os.environ if env is None else env, use_local=env is None)
+    try:
+        config = load_config(config_env)
+    except LLMCommandError as exc:
+        return {"configured": False, "error_type": type(exc).__name__}
+    return {
+        "configured": True,
+        "provider": config.provider,
+        "model": config.model,
+        "timeout_seconds": config.timeout_seconds,
+        "retry_attempts": config.retry_attempts,
+        "retry_base_delay_seconds": config.retry_base_delay_seconds,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "anthropic_version": config.anthropic_version,
+    }
+
+
 def complete_prompt(prompt: str, env: Mapping[str, str] | None = None) -> str:
     config_env = _with_local_config(os.environ if env is None else env, use_local=env is None)
     config = load_config(config_env)
@@ -147,7 +168,10 @@ def _load_local_config() -> dict[str, str]:
         "SKILL_REVISE_REVISION_LLM_TEMPERATURE",
         "SKILL_REVISE_REVISION_LLM_MAX_TOKENS",
         "SKILL_REVISE_REVISION_LLM_HTTP_TIMEOUT",
+        "SKILL_REVISE_REVISION_LLM_HTTP_RETRY_ATTEMPTS",
+        "SKILL_REVISE_REVISION_LLM_HTTP_RETRY_BASE_DELAY_SECONDS",
         "SKILL_REVISE_REVISION_LLM_SYSTEM_PROMPT",
+        "ANTHROPIC_VERSION",
         "REVISION_OPENROUTER_API_KEY",
         "REVISION_OPENROUTER_BASE_URL",
     ):

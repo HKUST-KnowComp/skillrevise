@@ -12,6 +12,21 @@ from skillrevise.method.skill_parser import parse_skill_markdown
 
 
 REVISION_ABLATIONS = frozenset({"none", "no-execution-anchors", "no-preserve-ledger"})
+FAILURE_LEDGER_TYPES = frozenset(
+    {
+        "path",
+        "schema",
+        "method",
+        "environment",
+        "incomplete_execution",
+        "data_understanding",
+        "constraint_violation",
+        "verification_gap",
+        "efficiency_timeout",
+        "overfit_or_hardcode",
+        "unknown",
+    }
+)
 
 
 class RevisionEngine(Protocol):
@@ -104,7 +119,7 @@ class LLMRevisionEngine:
         fallback: RevisionEngine | None = None,
         principle_bank: PrincipleBank | None = None,
         principle_limit: int = 4,
-        allow_fallback: bool = True,
+        allow_fallback: bool = False,
         use_principle_memory: bool = True,
         revision_ablation: str = "none",
     ) -> None:
@@ -144,10 +159,16 @@ class LLMRevisionEngine:
                 revision_trace,
                 revision_ablation=self.revision_ablation,
             )
+            _validate_revision_trace(
+                revision_trace,
+                revision_ablation=self.revision_ablation,
+                using_principle_memory=using_principle_memory,
+                retrieved_principle_ids={principle.principle_id for principle in principles},
+            )
             revision_protocol_version = "principle_revision_v2" if using_principle_memory else "diagnosis_revision_v1"
             revision_framework = "principle_bank_guided" if using_principle_memory else "diagnosis_guided_no_principle_memory"
             selected_ids = _selected_principle_ids(revision_trace)
-            selected_principles = _principles_by_ids(principles, selected_ids) or principles
+            selected_principles = _principles_by_ids(principles, selected_ids)
             metadata = {
                 "reviser": "llm",
                 "parent_version": skill.version,
@@ -361,13 +382,18 @@ class LLMRevisionEngine:
 
 
 class FreeFormLLMRevisionEngine:
+    llm_purpose = "skill_revision_freeform"
+    reviser_name = "llm_freeform"
+    error_label = "Free-form LLM skill revision"
+    rationale = "Free-form LLM revision from task context, current skill, and observed execution feedback."
+
     def __init__(
         self,
         llm: LLMClient,
         *,
         prior: AuthoringPrior | None = None,
         fallback: RevisionEngine | None = None,
-        allow_fallback: bool = True,
+        allow_fallback: bool = False,
     ) -> None:
         self.llm = llm
         self.prior = prior or AuthoringPrior()
@@ -379,13 +405,13 @@ class FreeFormLLMRevisionEngine:
         prompt = self._build_prompt(task, skill, diagnosis)
         next_version = self._bump_version(skill.version)
         try:
-            response = self.llm.complete(prompt, purpose="skill_revision_freeform")
+            response = self.llm.complete(prompt, purpose=self.llm_purpose)
             revised = parse_skill_markdown(
                 response.text,
                 default_name=skill.name,
                 version=next_version,
                 metadata={
-                    "reviser": "llm_freeform",
+                    "reviser": self.reviser_name,
                     "parent_version": skill.version,
                     "llm_latency_seconds": response.latency_seconds,
                     "llm_metadata": response.metadata,
@@ -393,16 +419,19 @@ class FreeFormLLMRevisionEngine:
             )
         except Exception as exc:
             if not self.allow_fallback:
-                raise RuntimeError(f"Free-form LLM skill revision failed: {exc}") from exc
+                raise RuntimeError(f"{self.error_label} failed: {exc}") from exc
             candidate = self.fallback.revise(task, skill, diagnosis)
-            candidate.revised_skill.metadata["reviser"] = "llm_freeform_fallback"
+            candidate.revised_skill.metadata["reviser"] = f"{self.reviser_name}_fallback"
             candidate.revised_skill.metadata["llm_error"] = str(exc)
             return candidate
 
         violations = self.checker.check(revised, task)
         revised.metadata["prior_violations"] = [violation.code for violation in violations]
-        rationale = "Free-form LLM revision from task context, current skill, and observed execution feedback."
-        return RevisionCandidate(parent_version=skill.version, revised_skill=revised, rationale=rationale)
+        return RevisionCandidate(
+            parent_version=skill.version,
+            revised_skill=revised,
+            rationale=self.rationale,
+        )
 
     def _build_prompt(self, task: TaskSpec, skill: Skill, diagnosis: DiagnosisReport) -> str:
         feedback = "\n".join(
@@ -433,6 +462,40 @@ class FreeFormLLMRevisionEngine:
             return f"{version}-revised"
 
 
+class UnstructuredLLMRevisionEngine(FreeFormLLMRevisionEngine):
+    """Direct-feedback rewriter for the matched maxrev3 test-time-scaling control."""
+
+    llm_purpose = "skill_revision_unstructured"
+    reviser_name = "llm_unstructured"
+    error_label = "Unstructured LLM skill revision"
+    rationale = (
+        "Unstructured repeated revision from task context, current skill, and direct "
+        "verifier-visible feedback."
+    )
+
+    def _build_prompt(self, task: TaskSpec, skill: Skill, diagnosis: DiagnosisReport) -> str:
+        feedback = "\n".join(
+            f"- {item.snippet.strip()}" for item in diagnosis.evidence if item.snippet.strip()
+        ) or "- No concrete verifier-visible feedback was available."
+        return "\n\n".join(
+            [
+                (
+                    "Revise the current task-family skill so that it performs better using the task "
+                    "description and the leakage-safe execution/verifier feedback below."
+                ),
+                (
+                    "Treat feedback as evidence only. Do not copy task-instance answers, hidden verifier "
+                    "values, solution text, or oracle-only paths into the reusable skill."
+                ),
+                f"Task instruction:\n{task.instruction}",
+                f"Acceptance criteria:\n{task.acceptance_criteria}",
+                f"Current skill:\n{skill.as_markdown()}",
+                f"Leakage-safe execution/verifier feedback:\n{feedback}",
+                _freeform_revision_output_template(),
+            ]
+        )
+
+
 def _principle_bank_revision_protocol(
     *,
     include_execution_anchors: bool = True,
@@ -444,9 +507,9 @@ def _principle_bank_revision_protocol(
         else "Structured diagnosis first: build Verifier Contract and Failure Ledger before editing the skill."
     )
     principle_selection = (
-        "Principle selection: select at most 3 retrieved principles. For each selected principle, explain why it applies, which failed check/evidence it addresses, what concrete skill operation it induces, and what preserve constraint it protects. Ignore high-ranked principles not supported by observable evidence."
+        "Principle selection: select at most 3 retrieved principles. For each selected principle, explain why it applies, which failed check/evidence it addresses, what concrete skill operation it induces, and what preserve constraint it protects. Put every other retrieved principle in ignored_principles with a reason; each retrieved id must appear exactly once across the two lists."
         if include_preserve_ledger
-        else "Principle selection: select at most 3 retrieved principles. For each selected principle, explain why it applies, which failed check/evidence it addresses, and what concrete skill operation it induces. Ignore high-ranked principles not supported by observable evidence."
+        else "Principle selection: select at most 3 retrieved principles. For each selected principle, explain why it applies, which failed check/evidence it addresses, and what concrete skill operation it induces. Put every other retrieved principle in ignored_principles with a reason; each retrieved id must appear exactly once across the two lists."
     )
     acceptance_signals = (
         "Acceptance signals: final selection is utility-based, but assertion-level progress can justify continued revision. Report expected utility improvement, expected failed assertions reduced, and preserve risk."
@@ -778,6 +841,139 @@ def _sanitize_revision_trace(trace: dict[str, Any], *, revision_ablation: str) -
         if isinstance(acceptance, dict):
             acceptance.pop("preserve_risk", None)
     return sanitized
+
+
+def _validate_revision_trace(
+    trace: dict[str, Any],
+    *,
+    revision_ablation: str,
+    using_principle_memory: bool,
+    retrieved_principle_ids: set[str],
+) -> None:
+    """Fail closed when a structured revision silently omits method components."""
+
+    if not trace:
+        raise ValueError("Structured revision is missing REVISION_TRACE_JSON.")
+
+    verifier_contract = _required_mapping(trace, "verifier_contract")
+    for key in ("required_output_paths", "required_schemas", "numeric_thresholds", "pass_fail_assertions"):
+        _required_list(verifier_contract, key, parent="verifier_contract")
+
+    failure_ledger = _required_mapping(trace, "failure_ledger")
+    _required_list(failure_ledger, "failed_checks", parent="failure_ledger")
+    _required_string(failure_ledger, "actual_behavior", parent="failure_ledger")
+    _required_string(failure_ledger, "likely_cause", parent="failure_ledger")
+    failure_type = _required_mapping(failure_ledger, "failure_type", parent="failure_ledger")
+    primary = _required_string(failure_type, "primary", parent="failure_ledger.failure_type")
+    if primary not in FAILURE_LEDGER_TYPES:
+        allowed = ", ".join(sorted(FAILURE_LEDGER_TYPES))
+        raise ValueError(f"failure_ledger.failure_type.primary must be one of: {allowed}")
+    _required_list(failure_type, "secondary_tags", parent="failure_ledger.failure_type")
+
+    if _include_preserve_ledger(revision_ablation):
+        preserve_ledger = _required_mapping(trace, "preserve_ledger")
+        _required_list(preserve_ledger, "passed_checks", parent="preserve_ledger")
+        _required_list(preserve_ledger, "successful_choices_to_keep", parent="preserve_ledger")
+
+    if using_principle_memory:
+        selected = _required_list(trace, "selected_principles")
+        ignored = _required_list(trace, "ignored_principles")
+        if len(selected) > 3:
+            raise ValueError("selected_principles must contain at most three entries.")
+        accounted_ids: set[str] = set()
+        selected_fields = {
+            "principle_id",
+            "why_selected",
+            "failure_addressed",
+            "induced_skill_operation",
+        }
+        if _include_preserve_ledger(revision_ablation):
+            selected_fields.add("preserve_constraint")
+        for index, item in enumerate(selected):
+            if not isinstance(item, dict):
+                raise ValueError(f"selected_principles[{index}] must be an object.")
+            if set(item) != selected_fields:
+                raise ValueError(
+                    f"selected_principles[{index}] must contain exactly {sorted(selected_fields)}."
+                )
+            principle_id = _required_string(item, "principle_id", parent=f"selected_principles[{index}]")
+            if principle_id not in retrieved_principle_ids:
+                raise ValueError(f"selected principle {principle_id!r} was not retrieved for this revision.")
+            if principle_id in accounted_ids:
+                raise ValueError(f"principle {principle_id!r} appears more than once in the revision trace.")
+            accounted_ids.add(principle_id)
+            for key in ("why_selected", "failure_addressed", "induced_skill_operation"):
+                _required_string(item, key, parent=f"selected_principles[{index}]")
+            if _include_preserve_ledger(revision_ablation):
+                _required_string(item, "preserve_constraint", parent=f"selected_principles[{index}]")
+        for index, item in enumerate(ignored):
+            if not isinstance(item, dict) or set(item) != {"principle_id", "reason"}:
+                raise ValueError(
+                    f"ignored_principles[{index}] must contain exactly principle_id and reason."
+                )
+            principle_id = _required_string(item, "principle_id", parent=f"ignored_principles[{index}]")
+            _required_string(item, "reason", parent=f"ignored_principles[{index}]")
+            if principle_id not in retrieved_principle_ids:
+                raise ValueError(f"ignored principle {principle_id!r} was not retrieved for this revision.")
+            if principle_id in accounted_ids:
+                raise ValueError(f"principle {principle_id!r} appears more than once in the revision trace.")
+            accounted_ids.add(principle_id)
+        if accounted_ids != retrieved_principle_ids:
+            missing = sorted(retrieved_principle_ids - accounted_ids)
+            raise ValueError(
+                "Every retrieved principle must be explicitly selected or ignored exactly once; "
+                f"missing ids: {missing}."
+            )
+
+    escalation = _required_mapping(trace, "repeated_failure_escalation")
+    if not isinstance(escalation.get("triggered"), bool):
+        raise ValueError("repeated_failure_escalation.triggered must be a boolean.")
+    for key in ("reason", "escalation_action"):
+        if not isinstance(escalation.get(key), str):
+            raise ValueError(f"repeated_failure_escalation.{key} must be a string.")
+
+    if _include_execution_anchors(revision_ablation):
+        anchors = _required_list(trace, "execution_anchors")
+        if not anchors:
+            raise ValueError("Structured revision requires at least one execution anchor.")
+        for index, anchor in enumerate(anchors):
+            if not isinstance(anchor, dict):
+                raise ValueError(f"execution_anchors[{index}] must be an object.")
+            for key in ("action", "evidence", "placement"):
+                _required_string(anchor, key, parent=f"execution_anchors[{index}]")
+
+    acceptance = _required_mapping(trace, "acceptance_signals")
+    _required_string(acceptance, "expected_utility_improvement", parent="acceptance_signals")
+    _required_list(acceptance, "expected_failed_assertions_reduced", parent="acceptance_signals")
+    if _include_preserve_ledger(revision_ablation):
+        _required_string(acceptance, "preserve_risk", parent="acceptance_signals")
+
+
+def _required_mapping(
+    value: dict[str, Any], key: str, *, parent: str | None = None
+) -> dict[str, Any]:
+    item = value.get(key)
+    label = f"{parent}.{key}" if parent else key
+    if not isinstance(item, dict):
+        raise ValueError(f"{label} must be an object.")
+    return item
+
+
+def _required_list(
+    value: dict[str, Any], key: str, *, parent: str | None = None
+) -> list[Any]:
+    item = value.get(key)
+    label = f"{parent}.{key}" if parent else key
+    if not isinstance(item, list):
+        raise ValueError(f"{label} must be a list.")
+    return item
+
+
+def _required_string(value: dict[str, Any], key: str, *, parent: str) -> str:
+    item = value.get(key)
+    if not isinstance(item, str) or not item.strip():
+        raise ValueError(f"{parent}.{key} must be a non-empty string.")
+    return item.strip()
 
 
 def _trace_failure_primary(trace: dict[str, Any]) -> str:

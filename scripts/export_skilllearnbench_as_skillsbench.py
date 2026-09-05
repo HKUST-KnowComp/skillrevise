@@ -171,12 +171,15 @@ def _manifest_record(
             "repo_path": str(repo_path),
             "skillsbench_task_dir": str(repo_path),
             "verifier_command": "bash tests/test.sh",
+            "verifier_protocol": "harbor-reward-file",
+            "verifier_reward_path": "/logs/verifier/reward.txt",
             "default_command": "bash tests/test.sh",
             "skilllearnbench_family": family,
             "skilllearnbench_instance": instance,
             "skilllearnbench_instance_index": instance_index,
             "skilllearnbench_original_task_id": task.task_id,
             "split": "train" if instance_index == 1 else "heldout",
+            "disable_sibling_transfer": True,
         }
     )
     return {
@@ -185,7 +188,7 @@ def _manifest_record(
         "instruction": task.instruction,
         "acceptance_criteria": [
             "The exported SkillLearnBench task instruction is satisfied.",
-            "The SkillsBench-style verifier command succeeds: `bash tests/test.sh`.",
+            "The Harbor verifier writes reward 1 to `/logs/verifier/reward.txt`.",
             "Do not rely on files from solution/ or hidden oracle answers.",
         ],
         "tags": _dedupe(["skilllearnbench", *task.tags]),

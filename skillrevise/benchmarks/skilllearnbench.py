@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from skillrevise.core.models import TaskSpec
+from skillrevise.core.io import require_unique_task_ids
 
 
 def _load_json_records(path: Path) -> list[dict[str, Any]]:
@@ -43,7 +44,7 @@ class SkillLearnBenchTaskLoader:
         else:
             tasks = [self._instance_to_task(instance) for instance in self._iter_instances(input_path)]
         tasks.sort(key=lambda item: item.task_id)
-        return tasks
+        return require_unique_task_ids(tasks, source=str(path))
 
     def _resolve_root_or_manifest(self, path: str | Path) -> Path:
         input_path = Path(path)
@@ -99,6 +100,7 @@ class SkillLearnBenchTaskLoader:
                 "skilllearnbench_task": family,
                 "skilllearnbench_instance": query_name,
                 "skilllearnbench_query_id": task_id,
+                "disable_sibling_transfer": True,
                 "timeout_seconds": int(task_config.get("agent", {}).get("timeout_sec", 1800) or 1800),
             },
         )
@@ -107,7 +109,13 @@ class SkillLearnBenchTaskLoader:
         task_id = str(record.get("task_id") or record.get("id") or f"task-{index}")
         family = str(record.get("family") or record.get("skilllearnbench_task") or task_id.split("/")[0])
         metadata = dict(record.get("metadata") or {})
-        for key in ("skilllearnbench_root", "skilllearnbench_task", "skilllearnbench_instance", "timeout_seconds"):
+        for key in (
+            "skilllearnbench_root",
+            "skilllearnbench_task",
+            "skilllearnbench_instance",
+            "disable_sibling_transfer",
+            "timeout_seconds",
+        ):
             if key in record and key not in metadata:
                 metadata[key] = record[key]
         return TaskSpec(

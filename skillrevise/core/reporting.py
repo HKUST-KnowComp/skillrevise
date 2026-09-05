@@ -43,8 +43,12 @@ def summarize_results(results: Sequence[HarnessResult]) -> dict[str, Any]:
         if result.iterations:
             initial_failure_counts.update(label.value for label in result.iterations[0].diagnosis.labels)
 
-    version_counts = Counter(result.selected_skill.version for result in results)
-    accepted = sum(int(_skill_is_accepted(result)) for result in results)
+    valid_selection_results = [result for result in results if _paired_evaluation_is_valid(result.selected_evaluation)]
+    version_counts = Counter(result.selected_skill.version for result in valid_selection_results)
+    accepted = sum(int(_skill_is_accepted(result)) for result in valid_selection_results)
+    rejected = len(valid_selection_results) - accepted
+    invalid = len(results) - len(valid_selection_results)
+    fallback_tasks = sum(int(_result_used_fallback(result)) for result in results)
     family_rows = _summarize_by_family(results)
 
     return {
@@ -66,11 +70,16 @@ def summarize_results(results: Sequence[HarnessResult]) -> dict[str, Any]:
         "selection_table": {
             "selected_versions": dict(sorted(version_counts.items())),
             "changed_by_revision": sum(
-                int(result.selected_skill.version != result.initial_skill.version) for result in results
+                int(result.selected_skill.version != result.initial_skill.version)
+                for result in valid_selection_results
             ),
             "accepted_skills": accepted,
-            "rejected_skills": len(results) - accepted,
-            "acceptance_rate": round(accepted / len(results), 6) if results else 0.0,
+            "rejected_skills": rejected,
+            "invalid_evaluations": invalid,
+            "acceptance_rate": (
+                round(accepted / len(valid_selection_results), 6) if valid_selection_results else 0.0
+            ),
+            "llm_fallback_tasks": fallback_tasks,
         },
         "family_table": family_rows,
         "per_task": [_task_row(result) for result in results],
@@ -88,7 +97,8 @@ def summarize_baseline_runs(items: Sequence[tuple[TaskSpec, ExecutionTrace]]) ->
                 "family": task.family,
                 "success": trace.success,
                 "status": trace.status,
-                "outcome_score": _round_optional(trace_outcome_score(trace)),
+                "evaluation_valid": _trace_is_valid(trace),
+                "outcome_score": _round_optional(_valid_trace_outcome_score(trace)),
                 "latency_seconds": trace.latency_seconds,
                 "tokens": trace.tokens,
                 "tool_calls": trace.tool_calls,
@@ -101,50 +111,80 @@ def summarize_baseline_runs(items: Sequence[tuple[TaskSpec, ExecutionTrace]]) ->
 
 
 def _aggregate_no_skill(evaluations: Sequence[PairedEvaluation]) -> dict[str, float]:
-    traces = [evaluation.no_skill for evaluation in evaluations]
-    return _aggregate_traces(traces)
+    valid = [evaluation.no_skill for evaluation in evaluations if _paired_evaluation_is_valid(evaluation)]
+    metrics = _aggregate_traces(valid)
+    metrics.update(
+        {
+            "num_evaluated": float(len(evaluations)),
+            "num_valid": float(len(valid)),
+            "num_invalid": float(len(evaluations) - len(valid)),
+        }
+    )
+    return metrics
 
 
 def _aggregate_traces(traces: Sequence[ExecutionTrace]) -> dict[str, float]:
     if not traces:
         return _empty_metrics()
+    valid = [trace for trace in traces if _trace_is_valid(trace)]
+    if not valid:
+        return _empty_metrics() | {
+            "num_evaluated": float(len(traces)),
+            "num_valid": 0.0,
+            "num_invalid": float(len(traces)),
+        }
     return {
-        "success_rate": _mean(float(trace.success) for trace in traces),
-        "outcome_score": _mean(_score_or_zero(trace) for trace in traces),
+        "num_evaluated": float(len(traces)),
+        "num_valid": float(len(valid)),
+        "num_invalid": float(len(traces) - len(valid)),
+        "success_rate": _mean(float(trace.success) for trace in valid),
+        "outcome_score": _mean(_score_or_zero(trace) for trace in valid),
         "success_gain": 0.0,
         "efficiency_gain": 0.0,
         "transfer_gain": 0.0,
         "interference_cost": 0.0,
         "overall_score": 0.0,
-        "tokens": _mean(trace.tokens for trace in traces),
-        "tool_calls": _mean(trace.tool_calls for trace in traces),
-        "steps": _mean(trace.steps for trace in traces),
-        "latency_seconds": _mean(trace.latency_seconds for trace in traces),
+        "tokens": _mean(trace.tokens for trace in valid),
+        "tool_calls": _mean(trace.tool_calls for trace in valid),
+        "steps": _mean(trace.steps for trace in valid),
+        "latency_seconds": _mean(trace.latency_seconds for trace in valid),
     }
 
 
 def _aggregate_evaluations(evaluations: Sequence[PairedEvaluation]) -> dict[str, float]:
     if not evaluations:
         return _empty_metrics()
+    valid = [evaluation for evaluation in evaluations if _paired_evaluation_is_valid(evaluation)]
+    if not valid:
+        return _empty_metrics() | {
+            "num_evaluated": float(len(evaluations)),
+            "num_valid": 0.0,
+            "num_invalid": float(len(evaluations)),
+        }
     return {
-        "success_rate": _mean(float(evaluation.with_skill.success) for evaluation in evaluations),
-        "outcome_score": _mean(_score_or_zero(evaluation.with_skill) for evaluation in evaluations),
-        "success_gain": _mean(evaluation.utility.success_gain for evaluation in evaluations),
-        "efficiency_gain": _mean(evaluation.utility.efficiency_gain for evaluation in evaluations),
-        "transfer_gain": _mean(evaluation.utility.transfer_gain for evaluation in evaluations),
-        "interference_cost": _mean(evaluation.utility.interference_cost for evaluation in evaluations),
-        "overall_score": _mean(evaluation.utility.overall_score for evaluation in evaluations),
-        "tokens": _mean(evaluation.with_skill.tokens for evaluation in evaluations),
-        "tool_calls": _mean(evaluation.with_skill.tool_calls for evaluation in evaluations),
-        "steps": _mean(evaluation.with_skill.steps for evaluation in evaluations),
-        "latency_seconds": _mean(evaluation.with_skill.latency_seconds for evaluation in evaluations),
+        "num_evaluated": float(len(evaluations)),
+        "num_valid": float(len(valid)),
+        "num_invalid": float(len(evaluations) - len(valid)),
+        "success_rate": _mean(float(evaluation.with_skill.success) for evaluation in valid),
+        "outcome_score": _mean(_score_or_zero(evaluation.with_skill) for evaluation in valid),
+        "success_gain": _mean(evaluation.utility.success_gain for evaluation in valid),
+        "efficiency_gain": _mean(evaluation.utility.efficiency_gain for evaluation in valid),
+        "transfer_gain": _mean(evaluation.utility.transfer_gain for evaluation in valid),
+        "interference_cost": _mean(evaluation.utility.interference_cost for evaluation in valid),
+        "overall_score": _mean(evaluation.utility.overall_score for evaluation in valid),
+        "tokens": _mean(evaluation.with_skill.tokens for evaluation in valid),
+        "tool_calls": _mean(evaluation.with_skill.tool_calls for evaluation in valid),
+        "steps": _mean(evaluation.with_skill.steps for evaluation in valid),
+        "latency_seconds": _mean(evaluation.with_skill.latency_seconds for evaluation in valid),
     }
 
 
 def _aggregate_transfer(evaluations: Sequence[PairedEvaluation]) -> dict[str, float]:
     if not evaluations:
         return {"num_evaluated": 0.0, "avg_transfer_gain": 0.0, "avg_interference_rate": 0.0}
-    evaluated = [item for item in evaluations if item.transfer_summary]
+    evaluated = [
+        item for item in evaluations if item.transfer_summary and _paired_evaluation_is_valid(item)
+    ]
     if not evaluated:
         return {"num_evaluated": 0.0, "avg_transfer_gain": 0.0, "avg_interference_rate": 0.0}
     return {
@@ -188,13 +228,19 @@ def _task_row(result: HarnessResult) -> dict[str, Any]:
         "no_skill_success": initial_eval.no_skill.success,
         "initial_success": initial_eval.with_skill.success,
         "selected_success": selected_eval.with_skill.success,
-        "no_skill_outcome_score": _round_optional(trace_outcome_score(initial_eval.no_skill)),
-        "initial_outcome_score": _round_optional(trace_outcome_score(initial_eval.with_skill)),
-        "selected_outcome_score": _round_optional(trace_outcome_score(selected_eval.with_skill)),
+        "no_skill_outcome_score": _round_optional(_valid_trace_outcome_score(initial_eval.no_skill)),
+        "initial_outcome_score": _round_optional(_valid_trace_outcome_score(initial_eval.with_skill)),
+        "selected_outcome_score": _round_optional(_valid_trace_outcome_score(selected_eval.with_skill)),
         "initial_overall_score": round(initial_eval.utility.overall_score, 6),
         "selected_overall_score": round(selected_eval.utility.overall_score, 6),
         "initial_failure_labels": [label.value for label in result.iterations[0].diagnosis.labels],
         "selected_transfer_gain": round(selected_eval.utility.transfer_gain, 6),
+        "initial_evaluation_valid": _paired_evaluation_is_valid(initial_eval),
+        "selected_evaluation_valid": _paired_evaluation_is_valid(selected_eval),
+        "selected_no_skill_valid": _trace_is_valid(selected_eval.no_skill),
+        "selected_with_skill_valid": _trace_is_valid(selected_eval.with_skill),
+        "evaluation_attempts": selected_eval.with_skill.metadata.get("evaluation_retry_attempts", 1),
+        "llm_fallback_used": _result_used_fallback(result),
     }
 
 
@@ -203,7 +249,12 @@ def _delta(current: dict[str, float], baseline: dict[str, float]) -> dict[str, f
 
 
 def _empty_metrics() -> dict[str, float]:
-    return {key: 0.0 for key in METRIC_KEYS}
+    return {
+        **{key: 0.0 for key in METRIC_KEYS},
+        "num_evaluated": 0.0,
+        "num_valid": 0.0,
+        "num_invalid": 0.0,
+    }
 
 
 def _score_or_zero(trace) -> float:
@@ -216,7 +267,41 @@ def _round_optional(value: float | None) -> float | None:
 
 
 def _skill_is_accepted(result: HarnessResult) -> bool:
-    return result.selected_evaluation.utility.overall_score > 0.0
+    return (
+        _paired_evaluation_is_valid(result.selected_evaluation)
+        and result.selected_evaluation.utility.overall_score > 0.0
+    )
+
+
+def _paired_evaluation_is_valid(evaluation: PairedEvaluation) -> bool:
+    return _trace_is_valid(evaluation.no_skill) and _trace_is_valid(evaluation.with_skill)
+
+
+def _trace_is_valid(trace: ExecutionTrace) -> bool:
+    if trace.status == "timeout" or trace.metadata.get("timed_out"):
+        return False
+    if trace.metadata.get("evaluation_forced_failed_after_retries"):
+        return False
+    if not trace.events and trace.tool_calls == 0:
+        return False
+    return trace_outcome_score(trace) is not None
+
+
+def _valid_trace_outcome_score(trace: ExecutionTrace) -> float | None:
+    return trace_outcome_score(trace) if _trace_is_valid(trace) else None
+
+
+def _result_used_fallback(result: HarnessResult) -> bool:
+    skills = [result.initial_skill, result.selected_skill, *(iteration.skill for iteration in result.iterations)]
+    for skill in skills:
+        if any("fallback" in str(skill.metadata.get(key, "")).lower() for key in ("author", "reviser")):
+            return True
+        if skill.metadata.get("llm_error"):
+            return True
+    for iteration in result.iterations:
+        if any(item.source == "llm_fallback" for item in iteration.diagnosis.evidence):
+            return True
+    return False
 
 
 def _mean(values) -> float:

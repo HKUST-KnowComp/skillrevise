@@ -1,0 +1,12 @@
+include LICENSE
+include NOTICE
+include README.md
+include pyproject.toml
+recursive-include skillrevise *.py
+recursive-include docs *.md *.png *.jpg
+recursive-include scripts *.py *.md
+recursive-include examples *.py *.md *.json
+prune data
+prune tests
+prune .github
+global-exclude __pycache__ *.py[cod] .DS_Store

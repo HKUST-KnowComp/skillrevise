@@ -16,8 +16,17 @@ Each bundle contains:
 - `skillsbench_tasks.json`: task manifest for `--manifest-kind skillsbench`.
 - `all_jobs.json`: compact task id list for batch launchers.
 
-From the repository root, load a bundle with:
+See [`SOURCES.md`](SOURCES.md) for upstream provenance and the license boundary.
+From the repository root, smoke-test bundle loading with:
 
 ```bash
-skillrevise data/skillsbench/skillsbench_tasks.json --manifest-kind skillsbench --workspace-root .
+skillrevise data/skillsbench/skillsbench_tasks.json \
+  --manifest-kind skillsbench --workspace-root . \
+  --mock --baseline-only --limit 1 \
+  --output runs/bundle_load_smoke.json
 ```
+
+This uses the synthetic adapter and is not a benchmark result. Real evaluation
+requires a Harbor-compatible external harness that returns a validated reward
+receipt; the bundled `tests/test.sh` scripts encode pass/fail in
+`/logs/verifier/reward.txt` and intentionally exit zero for Harbor collection.

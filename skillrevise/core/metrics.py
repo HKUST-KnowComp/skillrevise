@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from skillrevise.core.models import ExecutionTrace, UtilityBreakdown
@@ -39,19 +40,23 @@ def _relative_reduction(baseline: int | float, current: int | float) -> float:
 
 def trace_outcome_score(trace: ExecutionTrace) -> float | None:
     """Return the continuous benchmark reward when available, otherwise binary success."""
+    if trace.metadata.get("evaluation_valid") is False:
+        return None
     if "reward" not in trace.metadata:
         return float(trace.success)
 
     reward = trace.metadata.get("reward")
     if reward is None:
         return None
-    if isinstance(reward, (int, float)):
-        return float(reward)
+    if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+        value = float(reward)
+        return value if math.isfinite(value) else None
     if isinstance(reward, str):
         if not reward.strip():
             return None
         try:
-            return float(reward)
+            value = float(reward)
+            return value if math.isfinite(value) else None
         except ValueError:
             return None
     return None
@@ -79,6 +84,7 @@ def compute_utility(
             transfer_gain=0.0,
             interference_cost=0.0,
             overall_score=0.0,
+            efficiency_credit=0.0,
             notes=["Utility skipped because at least one run has no valid benchmark reward."],
         )
 
@@ -88,12 +94,17 @@ def compute_utility(
     step_gain = _relative_reduction(no_skill.steps, with_skill.steps)
     latency_gain = _relative_reduction(no_skill.latency_seconds, with_skill.latency_seconds)
     efficiency_gain = (token_gain + tool_gain + step_gain + latency_gain) / 4.0
-    interference = interference_cost
-    if interference is None:
-        interference = 1.0 if no_skill.success and not with_skill.success else 0.0
+    # Efficiency is useful only after the candidate satisfies the task.  Keep
+    # the raw change for diagnosis/reporting, but gate its contribution to the
+    # selection utility on verifier success.
+    efficiency_credit = efficiency_gain if with_skill.success else 0.0
+    # Interference is measured on the explicit sibling/transfer set F. Same-task
+    # regressions are already represented by success_gain and must not be
+    # penalized a second time when F is empty.
+    interference = 0.0 if interference_cost is None else interference_cost
     overall = (
         weights.alpha * success_gain
-        + weights.beta * efficiency_gain
+        + weights.beta * efficiency_credit
         + weights.gamma * transfer_gain
         - weights.lam * interference
     )
@@ -107,6 +118,8 @@ def compute_utility(
         notes.append("Skill reduces execution cost.")
     elif efficiency_gain < 0:
         notes.append("Skill increases execution cost.")
+    if not with_skill.success and efficiency_gain != 0:
+        notes.append("Efficiency change receives no utility credit until the skill succeeds.")
     if transfer_gain > 0:
         notes.append("Skill transfers to held-out sibling tasks.")
     if interference > 0:
@@ -122,5 +135,6 @@ def compute_utility(
         transfer_gain=transfer_gain,
         interference_cost=interference,
         overall_score=overall,
+        efficiency_credit=efficiency_credit,
         notes=notes,
     )

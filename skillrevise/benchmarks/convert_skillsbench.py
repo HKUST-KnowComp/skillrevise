@@ -76,6 +76,8 @@ def _task_dir_to_spec(task_dir: Path) -> TaskSpec:
         "instruction_path": str((task_dir / "instruction.md").resolve()),
         "task_toml_path": str((task_dir / "task.toml").resolve()),
         "verifier_command": verifier_command,
+        "verifier_protocol": "harbor-reward-file" if verifier_command else "",
+        "verifier_reward_path": "/logs/verifier/reward.txt" if verifier_command else "",
         "timeout_seconds": timeout,
         "skillsbench_version": str(task_toml.get("version", "")),
         "difficulty": metadata_section.get("difficulty"),
@@ -115,7 +117,10 @@ def _coerce_timeout(*values) -> int:
 def _acceptance_criteria_for_task(task_dir: Path, verifier_command: str) -> list[str]:
     criteria = ["The task instruction is satisfied in the prepared SkillsBench environment."]
     if verifier_command:
-        criteria.append(f"The SkillsBench verifier command succeeds: `{verifier_command}`.")
+        criteria.append(
+            f"The Harbor verifier entrypoint `{verifier_command}` writes reward 1 to "
+            "`/logs/verifier/reward.txt`."
+        )
     if (task_dir / "tests" / "test_outputs.py").exists():
         criteria.append("The generated outputs satisfy `tests/test_outputs.py`.")
     if (task_dir / "tests" / "expected_values.json").exists():
@@ -138,6 +143,7 @@ def _apply_defaults(
         family = default_family
     if default_verifier_command and not metadata.get("verifier_command"):
         metadata["verifier_command"] = default_verifier_command
+        metadata["verifier_protocol"] = "command-exit-code"
     if default_timeout_seconds is not None and not metadata.get("timeout_seconds"):
         metadata["timeout_seconds"] = default_timeout_seconds
     return replace(task, family=family, metadata=metadata)
@@ -157,6 +163,8 @@ def _validate_tasks(tasks: list[TaskSpec]) -> None:
             errors.append(prefix + "missing metadata.repo_path")
         if not task.metadata.get("verifier_command"):
             errors.append(prefix + "missing metadata.verifier_command")
+        if task.metadata.get("verifier_protocol") not in {"harbor-reward-file", "command-exit-code"}:
+            errors.append(prefix + "missing or unsupported metadata.verifier_protocol")
     if errors:
         joined = "\n".join(f"- {item}" for item in errors)
         raise ValueError(f"Invalid converted manifest:\n{joined}")

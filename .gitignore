@@ -7,6 +7,10 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
+build/
+dist/
+*.whl
+*.tar.gz
 
 # Environments
 .venv/

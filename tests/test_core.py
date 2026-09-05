@@ -5,7 +5,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from skillrevise.core.artifacts import ArtifactStore
+from skillrevise.core.io import write_json, write_public_json
 from skillrevise.core.models import ExecutionTrace, Skill, TaskSpec, TrajectoryEvent
 
 
@@ -47,15 +50,35 @@ def test_artifact_store_writes_task_skill_and_trace(tmp_path: Path) -> None:
     assert trace_path.exists()
 
 
-# Utility metrics
+@pytest.mark.parametrize("writer", [write_json, write_public_json])
+def test_receipt_writers_reject_nonstandard_floats(tmp_path: Path, writer) -> None:
+    with pytest.raises(ValueError, match="Out of range float values"):
+        writer(tmp_path / "invalid.json", {"value": float("nan")})
 
-import pytest
+
+def test_artifact_store_rejects_nonstandard_floats(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path / "artifacts")
+    run_dir = store.start_run("task-x", "v0")
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        store.write_json("invalid.json", {"value": float("inf")}, run_dir)
+
+
+# Utility metrics
 
 from skillrevise.core.metrics import UtilityWeights, compute_utility, utility_weights_for_preset
 from skillrevise.core.models import ExecutionTrace
 
 
-def make_trace(*, success: bool, reward: float | None | str = "missing", latency_seconds: float = 10.0) -> ExecutionTrace:
+def make_trace(
+    *,
+    success: bool,
+    reward: float | None | str = "missing",
+    tokens: int = 100,
+    tool_calls: int = 4,
+    steps: int = 8,
+    latency_seconds: float = 10.0,
+) -> ExecutionTrace:
     metadata = {} if reward == "missing" else {"reward": reward}
     return ExecutionTrace(
         run_id="run",
@@ -65,9 +88,9 @@ def make_trace(*, success: bool, reward: float | None | str = "missing", latency
         status="success" if success else "failure",
         started_at="2026-05-04T00:00:00Z",
         ended_at="2026-05-04T00:00:01Z",
-        tokens=100,
-        tool_calls=4,
-        steps=8,
+        tokens=tokens,
+        tool_calls=tool_calls,
+        steps=steps,
         latency_seconds=latency_seconds,
         outcome_summary="ok",
         metadata=metadata,
@@ -105,7 +128,97 @@ def test_compute_utility_skips_invalid_benchmark_runs() -> None:
 
     assert utility.overall_score == 0.0
     assert utility.efficiency_gain == 0.0
+    assert utility.efficiency_credit == 0.0
     assert "no valid benchmark reward" in utility.notes[0]
+
+
+def test_efficiency_credit_is_withheld_until_the_skill_succeeds() -> None:
+    no_skill = make_trace(
+        success=False,
+        reward=0.0,
+        tokens=100,
+        tool_calls=4,
+        steps=8,
+        latency_seconds=10.0,
+    )
+    with_skill = make_trace(
+        success=False,
+        reward=0.0,
+        tokens=50,
+        tool_calls=2,
+        steps=4,
+        latency_seconds=5.0,
+    )
+
+    utility = compute_utility(
+        no_skill,
+        with_skill,
+        weights=UtilityWeights(alpha=0.0, beta=1.0, gamma=0.0, lam=0.0),
+    )
+
+    assert utility.efficiency_gain == 0.5
+    assert utility.efficiency_credit == 0.0
+    assert utility.overall_score == 0.0
+    assert any("no utility credit" in note for note in utility.notes)
+
+
+def test_successful_skill_receives_efficiency_credit() -> None:
+    no_skill = make_trace(
+        success=False,
+        reward=0.0,
+        tokens=100,
+        tool_calls=4,
+        steps=8,
+        latency_seconds=10.0,
+    )
+    with_skill = make_trace(
+        success=True,
+        reward=0.0,
+        tokens=50,
+        tool_calls=2,
+        steps=4,
+        latency_seconds=5.0,
+    )
+
+    utility = compute_utility(
+        no_skill,
+        with_skill,
+        weights=UtilityWeights(alpha=0.0, beta=1.0, gamma=0.0, lam=0.0),
+    )
+
+    assert utility.efficiency_gain == 0.5
+    assert utility.efficiency_credit == 0.5
+    assert utility.overall_score == 0.5
+
+
+def test_same_task_regression_is_not_double_counted_as_transfer_interference() -> None:
+    no_skill = make_trace(success=True, reward=1.0)
+    with_skill = make_trace(success=False, reward=0.0)
+
+    utility = compute_utility(
+        no_skill,
+        with_skill,
+        weights=UtilityWeights(alpha=1.0, beta=0.0, gamma=0.0, lam=1.0),
+    )
+
+    assert utility.success_gain == -1.0
+    assert utility.interference_cost == 0.0
+    assert utility.overall_score == -1.0
+
+
+def test_explicit_heldout_interference_is_penalized() -> None:
+    no_skill = make_trace(success=False, reward=0.0)
+    with_skill = make_trace(success=False, reward=0.0)
+
+    utility = compute_utility(
+        no_skill,
+        with_skill,
+        interference_cost=0.5,
+        weights=UtilityWeights(alpha=0.0, beta=0.0, gamma=0.0, lam=1.0),
+    )
+
+    assert utility.interference_cost == 0.5
+    assert utility.overall_score == -0.5
 
 
 # Reporting summaries
@@ -149,6 +262,7 @@ def build_loop() -> HarnessLoop:
         diagnoser=HeuristicDiagnoser(),
         reviser=HeuristicRevisionEngine(),
         max_revisions=1,
+        terminal_on_success=False,
     )
 
 
@@ -196,3 +310,20 @@ def test_summarize_baseline_runs_reports_no_skill_scores() -> None:
     assert summary["baseline_table"]["outcome_score"] == 0.5
     assert summary["per_task"][0]["outcome_score"] == 0.5
     assert summary["per_task"][0]["success"] is False
+
+
+def test_reporting_excludes_a_pair_when_the_no_skill_trace_is_invalid() -> None:
+    source = make_task("invalid-pair", "tests/unit/test_math.py", "pytest -q tests/unit/test_math.py")
+    result = build_loop().run_task(source)
+    result.selected_evaluation.no_skill.metadata["evaluation_valid"] = False
+
+    summary = summarize_results([result])
+
+    assert summary["main_table"]["no_skill"]["num_valid"] == 0.0
+    assert summary["main_table"]["selected_skill"]["num_valid"] == 0.0
+    assert summary["selection_table"]["accepted_skills"] == 0
+    assert summary["selection_table"]["rejected_skills"] == 0
+    assert summary["selection_table"]["invalid_evaluations"] == 1
+    assert summary["per_task"][0]["selected_no_skill_valid"] is False
+    assert summary["per_task"][0]["selected_with_skill_valid"] is True
+    assert summary["per_task"][0]["selected_evaluation_valid"] is False

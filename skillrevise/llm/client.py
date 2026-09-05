@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ PROXY_ENV_KEYS = {
     "all_proxy",
     "no_proxy",
 }
+_PROCESS_TERMINATION_GRACE_SECONDS = 1.0
+_PROCESS_KILL_GRACE_SECONDS = 1.0
 
 
 @dataclass
@@ -61,24 +64,27 @@ class CommandLLMClient:
         set_env_with_legacy(env, "SKILL_REVISE_REVISION_LLM_PURPOSE", purpose)
 
         started = time.perf_counter()
-        completed = subprocess.run(
+        completed = _run_external_command(
             argv,
-            input=prompt,
-            capture_output=True,
-            text=True,
+            input_text=prompt,
             env=env,
             timeout=self.timeout_seconds,
         )
         latency = round(time.perf_counter() - started, 4)
         if completed.returncode != 0:
             raise RuntimeError(
-                f"LLM command failed for {purpose} with exit code {completed.returncode}: "
-                f"{completed.stderr.strip()}"
+                f"LLM command failed for {purpose} with exit code {completed.returncode}. "
+                "Inspect the external command's own logs for details."
             )
         return LLMResponse(
             text=completed.stdout.strip(),
             latency_seconds=latency,
-            metadata={"command": argv[0], "purpose": purpose, "stderr": completed.stderr.strip()},
+            metadata={
+                "command": os.path.basename(argv[0]),
+                "purpose": purpose,
+                "stderr_present": bool(completed.stderr.strip()),
+                "stderr_characters": len(completed.stderr),
+            },
         )
 
 
@@ -104,3 +110,92 @@ def _without_proxy_env(env: dict[str, str]) -> dict[str, str]:
     cleaned = {key: value for key, value in env.items() if key not in PROXY_ENV_KEYS}
     set_env_with_legacy(cleaned, "SKILL_REVISE_BYPASS_PROXY", "1")
     return cleaned
+
+
+def _run_external_command(
+    argv: list[str],
+    *,
+    input_text: str,
+    env: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run one provider wrapper and tear down its process group on timeout."""
+
+    popen_kwargs: dict[str, object] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        stdout, stderr = _terminate_timed_out_process(process, exc)
+        raise subprocess.TimeoutExpired(
+            argv,
+            timeout,
+            output=stdout,
+            stderr=stderr,
+        ) from exc
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _terminate_timed_out_process(
+    process: subprocess.Popen,
+    exc: subprocess.TimeoutExpired,
+) -> tuple[str | bytes | None, str | bytes | None]:
+    stdout = exc.output
+    stderr = exc.stderr
+    _signal_process_tree(process, force=False)
+    try:
+        final_stdout, final_stderr = process.communicate(
+            timeout=_PROCESS_TERMINATION_GRACE_SECONDS
+        )
+    except subprocess.TimeoutExpired as term_exc:
+        stdout = _prefer_timeout_output(term_exc.output, stdout)
+        stderr = _prefer_timeout_output(term_exc.stderr, stderr)
+        _signal_process_tree(process, force=True)
+        try:
+            final_stdout, final_stderr = process.communicate(
+                timeout=_PROCESS_KILL_GRACE_SECONDS
+            )
+        except subprocess.TimeoutExpired as kill_exc:
+            stdout = _prefer_timeout_output(kill_exc.output, stdout)
+            stderr = _prefer_timeout_output(kill_exc.stderr, stderr)
+            return stdout, stderr
+    else:
+        _signal_process_tree(process, force=True)
+    stdout = _prefer_timeout_output(final_stdout, stdout)
+    stderr = _prefer_timeout_output(final_stderr, stderr)
+    return stdout, stderr
+
+
+def _signal_process_tree(process: subprocess.Popen, *, force: bool) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+    except OSError:
+        pass
+
+
+def _prefer_timeout_output(
+    current: str | bytes | None,
+    previous: str | bytes | None,
+) -> str | bytes | None:
+    return previous if current in {None, "", b""} else current

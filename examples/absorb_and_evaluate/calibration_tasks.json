@@ -1,0 +1,17 @@
+{
+  "tasks": [
+    {
+      "task_id": "demo-calibration-aggregation",
+      "family": "integer-aggregation",
+      "instruction": "Read the integer values in request.json. Return JSON with exactly three keys: sorted_unique (the distinct input integers in ascending order), count (the number of original input entries, including duplicates), and sum (the sum of all original input entries, including duplicates). Return only JSON, without a Markdown fence.",
+      "acceptance_criteria": [
+        "The output is a JSON object with exactly the required fields and integer values.",
+        "Sorting and deduplication affect sorted_unique only; count and sum include duplicates."
+      ],
+      "metadata": {
+        "repo_path": "examples/absorb_and_evaluate/tasks/calibration",
+        "timeout_seconds": 600
+      }
+    }
+  ]
+}

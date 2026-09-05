@@ -600,7 +600,7 @@ class LLMSkillAuthor:
         prompt_builder: SkillAuthoringPromptBuilder | NaiveSkillAuthoringPromptBuilder | SkillCreatorPromptBuilder | None = None,
         fallback_author: SkillAuthor | None = None,
         checker: SkillConstraintChecker | None = None,
-        allow_fallback: bool = True,
+        allow_fallback: bool = False,
     ) -> None:
         self.llm = llm
         self.prompt_builder = prompt_builder or SkillAuthoringPromptBuilder()

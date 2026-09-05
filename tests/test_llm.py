@@ -3,7 +3,12 @@ from __future__ import annotations
 
 # Command LLM client
 
-from types import SimpleNamespace
+import json
+import os
+import signal
+import subprocess
+
+import pytest
 
 from skillrevise.core.env import legacy_env_name
 from skillrevise.llm import CommandLLMClient
@@ -12,14 +17,24 @@ from skillrevise.llm import CommandLLMClient
 def test_command_llm_client_can_bypass_proxy(monkeypatch) -> None:
     captured = {}
 
-    def fake_run(argv, input, capture_output, text, env, timeout):
-        captured["env"] = env
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+    class SuccessfulProcess:
+        pid = 1234
+        returncode = 0
+
+        def communicate(self, *, input, timeout):
+            captured["input"] = input
+            captured["timeout"] = timeout
+            return "ok", ""
+
+    def fake_popen(argv, **kwargs):
+        captured["env"] = kwargs["env"]
+        captured["start_new_session"] = kwargs.get("start_new_session")
+        return SuccessfulProcess()
 
     monkeypatch.setenv("SKILL_REVISE_BYPASS_PROXY", "1")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
     monkeypatch.setenv("http_proxy", "http://proxy.example")
-    monkeypatch.setattr("skillrevise.llm.client.subprocess.run", fake_run)
+    monkeypatch.setattr("skillrevise.llm.client.subprocess.Popen", fake_popen)
 
     response = CommandLLMClient("fake-llm").complete("prompt", purpose="skill_authoring")
 
@@ -28,13 +43,97 @@ def test_command_llm_client_can_bypass_proxy(monkeypatch) -> None:
     assert "http_proxy" not in captured["env"]
     assert captured["env"]["SKILL_REVISE_REVISION_LLM_PURPOSE"] == "skill_authoring"
     assert captured["env"][legacy_env_name("SKILL_REVISE_REVISION_LLM_PURPOSE")] == "skill_authoring"
+    assert captured["input"] == "prompt"
+    if os.name == "posix":
+        assert captured["start_new_session"] is True
+
+
+def test_command_llm_client_timeout_kills_process_group_and_preserves_output(monkeypatch) -> None:
+    signals = []
+
+    class TimedOutProcess:
+        pid = 5678
+        returncode = -9
+
+        def __init__(self):
+            self.communicate_calls = 0
+
+        def communicate(self, *, input=None, timeout):
+            self.communicate_calls += 1
+            if self.communicate_calls == 1:
+                assert input == "prompt"
+                raise subprocess.TimeoutExpired(
+                    ["fake-llm"], timeout, output="partial", stderr="late"
+                )
+            if self.communicate_calls == 2:
+                assert input is None
+                raise subprocess.TimeoutExpired(
+                    ["fake-llm"], timeout, output="partial+term", stderr="late+term"
+                )
+            return "partial+term+kill", "late+term+kill"
+
+        def terminate(self):
+            signals.append("terminate")
+
+        def kill(self):
+            signals.append("kill")
+
+    def fake_popen(argv, **kwargs):
+        if os.name == "posix":
+            assert kwargs["start_new_session"] is True
+        return TimedOutProcess()
+
+    monkeypatch.setattr("skillrevise.llm.client.subprocess.Popen", fake_popen)
+    monkeypatch.setattr(
+        "skillrevise.llm.client.os.killpg",
+        lambda pid, sig: signals.append((pid, sig)),
+        raising=False,
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        CommandLLMClient("fake-llm", timeout_seconds=7).complete(
+            "prompt", purpose="skill_authoring"
+        )
+
+    assert caught.value.output == "partial+term+kill"
+    assert caught.value.stderr == "late+term+kill"
+    if os.name == "posix":
+        assert signals == [(5678, signal.SIGTERM), (5678, signal.SIGKILL)]
+    else:
+        assert signals == ["terminate", "kill"]
 
 
 # Provider command wrapper
 
-import pytest
-
 from skillrevise.llm import command as llm_command
+
+
+def test_public_llm_config_receipt_records_settings_without_secrets_or_endpoint() -> None:
+    receipt = llm_command.public_config_receipt(
+        {
+            "SKILL_REVISE_REVISION_LLM_PROVIDER": "openai",
+            "SKILL_REVISE_REVISION_LLM_MODEL": "test-model",
+            "SKILL_REVISE_REVISION_LLM_API_KEY": "super-secret",
+            "SKILL_REVISE_REVISION_LLM_BASE_URL": "https://private.example.test/v1",
+            "SKILL_REVISE_REVISION_LLM_TEMPERATURE": "0.1",
+            "SKILL_REVISE_REVISION_LLM_MAX_TOKENS": "1234",
+            "SKILL_REVISE_REVISION_LLM_HTTP_TIMEOUT": "77",
+            "SKILL_REVISE_REVISION_LLM_HTTP_RETRY_ATTEMPTS": "4",
+            "SKILL_REVISE_REVISION_LLM_HTTP_RETRY_BASE_DELAY_SECONDS": "1.5",
+        }
+    )
+
+    assert receipt["configured"] is True
+    assert receipt["provider"] == "openai"
+    assert receipt["model"] == "test-model"
+    assert receipt["temperature"] == 0.1
+    assert receipt["max_tokens"] == 1234
+    assert receipt["timeout_seconds"] == 77
+    assert receipt["retry_attempts"] == 4
+    assert receipt["retry_base_delay_seconds"] == 1.5
+    rendered = str(receipt)
+    assert "super-secret" not in rendered
+    assert "private.example.test" not in rendered
 
 
 def test_openai_compatible_wrapper_builds_chat_completion_payload(monkeypatch) -> None:
@@ -378,7 +477,7 @@ import pytest
 
 from skillrevise.method.authoring import LLMSkillAuthor, NaiveSkillAuthoringPromptBuilder, SkillCreatorPromptBuilder
 from skillrevise.method import principles as principles_module
-from skillrevise.method.diagnosis import LLMDiagnoser, NoOpDiagnoser
+from skillrevise.method.diagnosis import HeuristicDiagnoser, LLMDiagnoser, NoOpDiagnoser
 from skillrevise.llm import StaticLLMClient
 from skillrevise.core.metrics import compute_utility
 from skillrevise.core.models import (
@@ -391,8 +490,17 @@ from skillrevise.core.models import (
     TaskSpec,
     TrajectoryEvent,
 )
-from skillrevise.method.principles import PrincipleAbsorber, PrincipleBank, PrincipleRetrievalConfig
-from skillrevise.method.revision import FreeFormLLMRevisionEngine, LLMRevisionEngine
+from skillrevise.method.principles import (
+    LEGACY_HEURISTIC_ABSORPTION_MODE,
+    PrincipleAbsorber,
+    PrincipleBank,
+    PrincipleRetrievalConfig,
+)
+from skillrevise.method.revision import (
+    FreeFormLLMRevisionEngine,
+    LLMRevisionEngine,
+    UnstructuredLLMRevisionEngine,
+)
 
 
 VALID_SKILL_MARKDOWN = """
@@ -416,6 +524,55 @@ Use for swe-debug tasks where files, tools, commands, or verifier routes may var
 - Only act after inputs, files, commands, and verifier route are checked in the current environment.
 - Stop and re-check when verifier output contradicts the current plan.
 """
+
+
+VALID_STRUCTURED_REVISION_RESPONSE = """
+REVISION_TRACE_JSON:
+```json
+{
+  "verifier_contract": {
+    "required_output_paths": [],
+    "required_schemas": [],
+    "numeric_thresholds": [],
+    "pass_fail_assertions": ["Run the repository-native verifier."]
+  },
+  "failure_ledger": {
+    "failed_checks": ["Repository-native verification failed."],
+    "actual_behavior": "The current skill did not complete a passing validation flow.",
+    "likely_cause": "The workflow assumes an environment detail before checking it.",
+    "failure_type": {"primary": "environment", "secondary_tags": []}
+  },
+  "preserve_ledger": {"passed_checks": [], "successful_choices_to_keep": []},
+  "selected_principles": [],
+  "ignored_principles": [],
+  "repeated_failure_escalation": {"triggered": false, "reason": "", "escalation_action": ""},
+  "execution_anchors": [
+    {
+      "action": "Run the discovered repository-native verifier.",
+      "evidence": "The command exits successfully and its assertions pass.",
+      "placement": "Final validation step"
+    }
+  ],
+  "acceptance_signals": {
+    "expected_utility_improvement": "Repair the observed validation failure.",
+    "expected_failed_assertions_reduced": ["Repository-native verification failed."],
+    "preserve_risk": "low"
+  }
+}
+```
+
+REVISED_SKILL_MARKDOWN:
+""" + VALID_SKILL_MARKDOWN
+
+
+def with_ignored_principles(response: str, *principle_ids: str) -> str:
+    ignored = [
+        {"principle_id": principle_id, "reason": "Not applicable to this diagnosed defect."}
+        for principle_id in principle_ids
+    ]
+    marker = '"ignored_principles": [],'
+    assert marker in response
+    return response.replace(marker, f'"ignored_principles": {json.dumps(ignored)},', 1)
 
 
 def make_task() -> TaskSpec:
@@ -460,6 +617,28 @@ def bm25_revision_engine(llm: StaticLLMClient, **kwargs) -> LLMRevisionEngine:
         ),
         **kwargs,
     )
+
+
+def test_reported_cost_profile_uses_one_logical_llm_call_per_generated_repair() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this swe-debug task quickly.",
+        when_to_use="Use for similar swe-debug tasks.",
+        procedure=["Directly run a fixed command."],
+        constraints=["Prefer the first available command."],
+    )
+    evaluation = make_evaluation(task, skill)
+    llm = StaticLLMClient([VALID_STRUCTURED_REVISION_RESPONSE])
+
+    diagnosis = HeuristicDiagnoser().diagnose(task, skill, evaluation)
+    candidate = bm25_revision_engine(llm, principle_limit=0).revise(
+        task, skill, diagnosis
+    )
+
+    assert diagnosis.revision_warranted is True
+    assert candidate.revised_skill.version == "v1"
+    assert [call["purpose"] for call in llm.calls] == ["skill_revision"]
 
 
 def make_evaluation(task: TaskSpec, skill: Skill) -> PairedEvaluation:
@@ -548,11 +727,12 @@ def test_llm_diagnoser_parses_json_report() -> None:
         [
             """
 {
+  "revision_warranted": true,
   "labels": ["environment_mismatch", "false_certainty"],
   "evidence": [
     {
       "source": "trace",
-      "snippet": "fixed command failed",
+      "snippet": "The skill assumed a fixed command.",
       "reason": "The skill assumed a command before environment discovery."
     }
   ],
@@ -567,10 +747,148 @@ def test_llm_diagnoser_parses_json_report() -> None:
     report = LLMDiagnoser(llm).diagnose(task, skill, make_evaluation(task, skill))
 
     assert report.labels == [FailureType.ENVIRONMENT_MISMATCH, FailureType.FALSE_CERTAINTY]
+    assert report.revision_warranted is True
     assert report.evidence[0].source == "trace"
     assert report.rewrite_targets == ["Add environment discovery before execution."]
     assert report.evidence[-1].source == "llm_metadata"
     assert llm.calls[0]["purpose"] == "skill_diagnosis"
+
+
+def test_llm_diagnoser_accepts_camera_ready_failure_taxonomy_labels() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+    llm = StaticLLMClient(
+        [
+            """
+{
+  "revision_warranted": true,
+  "labels": ["path", "verification gap", "overfit or hardcode"],
+  "evidence": [
+    {
+      "source": "trace",
+      "snippet": "The skill assumed a fixed command.",
+      "reason": "The observed command assumption is not grounded in the current workspace."
+    }
+  ],
+  "causal_judgment": "The skill caused an unverified path assumption.",
+  "rewrite_targets": ["Discover paths and rerun the verifier."],
+  "summary": "The failure is repairable at the skill level."
+}
+"""
+        ]
+    )
+
+    report = LLMDiagnoser(llm).diagnose(task, skill, make_evaluation(task, skill))
+
+    assert report.labels == [
+        FailureType.PATH,
+        FailureType.VERIFICATION_GAP,
+        FailureType.OVERFIT_OR_HARDCODE,
+    ]
+
+
+def test_llm_diagnoser_rejects_revision_based_on_ungrounded_evidence() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+    llm = StaticLLMClient(
+        [
+            '{"revision_warranted": true, "labels": ["environment_mismatch"], '
+            '"evidence": [{"source": "verifier", "snippet": "hidden test says answer 42", '
+            '"reason": "This allegedly came from the verifier."}], '
+            '"causal_judgment": "The skill is wrong.", '
+            '"rewrite_targets": ["Hard-code the alleged answer."], "summary": "revise"}'
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="without an evidence snippet copied"):
+        LLMDiagnoser(llm, allow_fallback=False).diagnose(
+            task, skill, make_evaluation(task, skill)
+        )
+
+
+def test_llm_diagnoser_rejects_evidence_found_only_in_no_skill_trace() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+    no_skill = make_trace(
+        skill_version=None,
+        success=False,
+        tokens=1400,
+        events=[
+            TrajectoryEvent(
+                step_index=1,
+                kind="env_error",
+                summary="A distinctive failure occurred only without the skill.",
+            )
+        ],
+    )
+    with_skill = make_trace(skill_version=skill.version, success=False, tokens=1400)
+    evaluation = PairedEvaluation(
+        task=task,
+        skill=skill,
+        no_skill=no_skill,
+        with_skill=with_skill,
+        utility=compute_utility(no_skill, with_skill),
+    )
+    llm = StaticLLMClient(
+        [
+            '{"revision_warranted": true, "labels": ["environment_mismatch"], '
+            '"evidence": [{"source": "trace", "snippet": '
+            '"A distinctive failure occurred only without the skill.", '
+            '"reason": "This does not attribute a defect to the skill."}], '
+            '"causal_judgment": "The skill is wrong.", '
+            '"rewrite_targets": ["Rewrite it."], "summary": "revise"}'
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="without an evidence snippet copied"):
+        LLMDiagnoser(llm, allow_fallback=False).diagnose(task, skill, evaluation)
+
+
+def test_llm_diagnoser_accepts_explicit_paired_comparison_evidence() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+    llm = StaticLLMClient(
+        [
+            '{"revision_warranted": true, "labels": ["environment_mismatch"], '
+            '"evidence": [{"source": "comparison", "snippet": '
+            '"success: no_skill=True; with_skill=False", '
+            '"reason": "Adding the skill changes a passing execution into a failure."}], '
+            '"causal_judgment": "The installed skill causes the regression.", '
+            '"rewrite_targets": ["Remove the brittle command assumption."], '
+            '"summary": "Skill-attributed regression."}'
+        ]
+    )
+
+    report = LLMDiagnoser(llm, allow_fallback=False).diagnose(
+        task, skill, make_evaluation(task, skill)
+    )
+
+    assert report.evidence[0].source == "comparison"
+    assert "no_skill=True; with_skill=False" in report.evidence[0].snippet
 
 
 def test_noop_diagnoser_withholds_failure_analysis() -> None:
@@ -591,6 +909,42 @@ def test_noop_diagnoser_withholds_failure_analysis() -> None:
     assert "disabled" in report.summary.lower()
 
 
+def test_llm_diagnoser_can_fail_instead_of_silently_changing_methods() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+
+    with pytest.raises(RuntimeError, match="LLM skill diagnosis failed"):
+        LLMDiagnoser(StaticLLMClient([]), allow_fallback=False).diagnose(
+            task, skill, make_evaluation(task, skill)
+        )
+
+
+def test_llm_diagnoser_requires_explicit_revision_gate_verdict() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task quickly.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+    )
+    llm = StaticLLMClient(
+        [
+            '{"labels": ["environment_mismatch"], "evidence": [], '
+            '"causal_judgment": "environment failure", "rewrite_targets": [], "summary": "stop"}'
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="revision_warranted must be a boolean"):
+        LLMDiagnoser(llm, allow_fallback=False).diagnose(task, skill, make_evaluation(task, skill))
+
+
 def test_llm_revision_engine_bumps_version_and_parses_revised_skill() -> None:
     task = make_task()
     skill = Skill(
@@ -608,7 +962,17 @@ def test_llm_revision_engine_bumps_version_and_parses_revised_skill() -> None:
         rewrite_targets=["Add environment discovery and fallback handling."],
         summary="Needs grounding.",
     )
-    llm = StaticLLMClient([VALID_SKILL_MARKDOWN])
+    llm = StaticLLMClient(
+        [
+            with_ignored_principles(
+                VALID_STRUCTURED_REVISION_RESPONSE,
+                "environment-output-grounding",
+                "fallback-after-tool-failure",
+                "transfer-preserving-repair",
+                "trigger-noninterference",
+            )
+        ]
+    )
 
     candidate = bm25_revision_engine(llm).revise(task, skill, diagnosis)
 
@@ -637,13 +1001,68 @@ def test_llm_revision_engine_bumps_version_and_parses_revised_skill() -> None:
     assert "Executable repair guard" in llm.calls[0]["prompt"]
     assert "action, expected observable evidence, and placement" in llm.calls[0]["prompt"]
     assert "not memorize this task's answer" in llm.calls[0]["prompt"]
-    assert candidate.principles
+    assert candidate.principles == []
     assert candidate.revised_skill.metadata["revision_framework"] == "principle_bank_guided"
     assert candidate.revised_skill.metadata["revision_protocol_version"] == "principle_revision_v2"
     assert candidate.revised_skill.metadata["retrieved_principle_ids"]
     assert "revision_trace" in candidate.revised_skill.metadata
-    assert candidate.revised_skill.metadata["principle_ids"]
+    assert candidate.revised_skill.metadata["principle_ids"] == []
     assert llm.calls[0]["purpose"] == "skill_revision"
+
+
+def test_llm_revision_engine_rejects_unaccounted_retrieved_principles() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this swe-debug task quickly.",
+        when_to_use="Use for similar swe-debug tasks.",
+        procedure=["Inspect the environment before running the verifier."],
+        constraints=["Do not assume fixed paths."],
+        version="v0",
+    )
+    diagnosis = DiagnosisReport(
+        labels=[FailureType.ENVIRONMENT_MISMATCH],
+        evidence=[],
+        causal_judgment="The skill assumes a fixed environment.",
+        rewrite_targets=["Add environment discovery."],
+        summary="Needs grounding.",
+    )
+
+    with pytest.raises(RuntimeError, match="Every retrieved principle must be explicitly"):
+        bm25_revision_engine(
+            StaticLLMClient([VALID_STRUCTURED_REVISION_RESPONSE]),
+            allow_fallback=False,
+        ).revise(task, skill, diagnosis)
+
+
+def test_structured_revision_rejects_plain_markdown_without_method_trace() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this task.",
+        when_to_use="Use for similar tasks.",
+        procedure=["Run a fixed command."],
+        constraints=["Prefer a direct fix."],
+        version="v0",
+    )
+    diagnosis = DiagnosisReport(
+        labels=[FailureType.ENVIRONMENT_MISMATCH],
+        evidence=[
+            DiagnosisEvidence(
+                source="trace",
+                snippet="The fixed command failed.",
+                reason="The command was not discovered in the current environment.",
+            )
+        ],
+        causal_judgment="The skill assumes an unavailable command.",
+        rewrite_targets=["Discover the validation command before using it."],
+        summary="Environment mismatch.",
+    )
+
+    with pytest.raises(RuntimeError, match="missing REVISION_TRACE_JSON"):
+        bm25_revision_engine(StaticLLMClient([VALID_SKILL_MARKDOWN])).revise(
+            task, skill, diagnosis
+        )
 
 
 def test_llm_revision_engine_can_disable_principle_memory_but_keep_diagnosis() -> None:
@@ -669,7 +1088,7 @@ def test_llm_revision_engine_can_disable_principle_memory_but_keep_diagnosis() -
         rewrite_targets=["Add output-path existence checks."],
         summary="Missing output.",
     )
-    llm = StaticLLMClient([VALID_SKILL_MARKDOWN])
+    llm = StaticLLMClient([VALID_STRUCTURED_REVISION_RESPONSE])
 
     candidate = LLMRevisionEngine(
         llm,
@@ -712,21 +1131,44 @@ def test_llm_revision_engine_can_ablate_execution_anchors() -> None:
 REVISION_TRACE_JSON:
 ```json
 {
-  "failure_ledger": {"failure_type": {"primary": "path", "secondary_tags": []}},
+  "verifier_contract": {
+    "required_output_paths": [], "required_schemas": [], "numeric_thresholds": [],
+    "pass_fail_assertions": ["validation passes"]
+  },
+  "failure_ledger": {
+    "failed_checks": ["validation passes"],
+    "actual_behavior": "validation failed",
+    "likely_cause": "path assumption",
+    "failure_type": {"primary": "path", "secondary_tags": []}
+  },
+  "preserve_ledger": {"passed_checks": [], "successful_choices_to_keep": []},
   "selected_principles": [],
+  "ignored_principles": [],
+  "repeated_failure_escalation": {"triggered": false, "reason": "", "escalation_action": ""},
   "execution_anchors": [
     {"action": "Run verifier.", "evidence": "Passes.", "placement": "Final check"}
   ],
   "acceptance_signals": {
     "expected_utility_improvement": "better",
-    "expected_failed_assertions_reduced": []
+    "expected_failed_assertions_reduced": [],
+    "preserve_risk": "low"
   }
 }
 ```
 
 REVISED_SKILL_MARKDOWN:
 """ + VALID_SKILL_MARKDOWN
-    llm = StaticLLMClient([traced_response])
+    llm = StaticLLMClient(
+        [
+            with_ignored_principles(
+                traced_response,
+                "environment-output-grounding",
+                "fallback-after-tool-failure",
+                "transfer-preserving-repair",
+                "trigger-noninterference",
+            )
+        ]
+    )
 
     candidate = bm25_revision_engine(llm, revision_ablation="no-execution-anchors").revise(
         task, skill, diagnosis
@@ -779,7 +1221,16 @@ def test_llm_revision_engine_can_ablate_preserve_ledger() -> None:
 REVISION_TRACE_JSON:
 ```json
 {
-  "failure_ledger": {"failure_type": {"primary": "schema", "secondary_tags": []}},
+  "verifier_contract": {
+    "required_output_paths": [], "required_schemas": ["json"], "numeric_thresholds": [],
+    "pass_fail_assertions": ["schema validates"]
+  },
+  "failure_ledger": {
+    "failed_checks": ["schema validates"],
+    "actual_behavior": "schema mismatch",
+    "likely_cause": "schema handling",
+    "failure_type": {"primary": "schema", "secondary_tags": []}
+  },
   "preserve_ledger": {
     "passed_checks": ["output path correct"],
     "successful_choices_to_keep": ["keep /output/result.json"]
@@ -793,6 +1244,8 @@ REVISION_TRACE_JSON:
       "preserve_constraint": "keep schema"
     }
   ],
+  "ignored_principles": [],
+  "repeated_failure_escalation": {"triggered": false, "reason": "", "escalation_action": ""},
   "execution_anchors": [
     {"action": "Reload output.", "evidence": "JSON parses.", "placement": "Final check"}
   ],
@@ -806,7 +1259,16 @@ REVISION_TRACE_JSON:
 
 REVISED_SKILL_MARKDOWN:
 """ + VALID_SKILL_MARKDOWN
-    llm = StaticLLMClient([traced_response])
+    llm = StaticLLMClient(
+        [
+            with_ignored_principles(
+                traced_response,
+                "input-schema-validation",
+                "trigger-noninterference",
+                "verifier-contract-alignment",
+            )
+        ]
+    )
 
     candidate = bm25_revision_engine(llm, revision_ablation="no-preserve-ledger").revise(
         task, skill, diagnosis
@@ -955,7 +1417,16 @@ REVISION_TRACE_JSON:
 REVISED_SKILL_MARKDOWN:
 """ + VALID_SKILL_MARKDOWN
 
-    llm = StaticLLMClient([traced_response])
+    llm = StaticLLMClient(
+        [
+            with_ignored_principles(
+                traced_response,
+                "fallback-after-tool-failure",
+                "input-schema-validation",
+                "verifier-contract-alignment",
+            )
+        ]
+    )
 
     candidate = bm25_revision_engine(llm).revise(task, skill, diagnosis)
 
@@ -1010,7 +1481,17 @@ def test_llm_revision_engine_includes_previous_trace_as_task_local_memory() -> N
         rewrite_targets=["Escalate method repair."],
         summary="Needs method-level repair.",
     )
-    llm = StaticLLMClient([VALID_SKILL_MARKDOWN])
+    llm = StaticLLMClient(
+        [
+            with_ignored_principles(
+                VALID_STRUCTURED_REVISION_RESPONSE,
+                "environment-output-grounding",
+                "input-schema-validation",
+                "trigger-noninterference",
+                "verifier-contract-alignment",
+            )
+        ]
+    )
 
     bm25_revision_engine(llm).revise(task, skill, diagnosis)
 
@@ -1040,7 +1521,9 @@ def test_llm_revision_engine_falls_back_by_default_on_llm_failure() -> None:
         summary="Needs grounding.",
     )
 
-    candidate = bm25_revision_engine(StaticLLMClient([])).revise(task, skill, diagnosis)
+    candidate = bm25_revision_engine(StaticLLMClient([]), allow_fallback=True).revise(
+        task, skill, diagnosis
+    )
 
     assert candidate.revised_skill.version == "v1"
     assert candidate.revised_skill.metadata["reviser"] == "llm_fallback"
@@ -1138,7 +1621,7 @@ def test_embedding_http_ignores_legacy_openai_key(monkeypatch) -> None:
             return False
 
         def read(self):
-            return b'{"data": [{"embedding": [0.1, 0.2]}]}'
+            return b'{"data": [{"index": 0, "embedding": [0.1, 0.2]}]}'
 
     def fake_urlopen(request, timeout):
         captured_headers.update({key.lower(): value for key, value in request.header_items()})
@@ -1191,6 +1674,7 @@ def test_principle_absorber_adds_utility_positive_repair() -> None:
         causal_judgment="The skill claimed success too early.",
         rewrite_targets=["Add a final verifier-visible output existence check."],
         summary="Needs verification.",
+        revision_warranted=True,
     )
     before_eval = PairedEvaluation(
         task=task,
@@ -1210,14 +1694,18 @@ def test_principle_absorber_adds_utility_positive_repair() -> None:
         utility=compute_utility(before_eval.no_skill, make_trace(skill_version="v1", success=True, tokens=900)),
     )
     bank = PrincipleBank([])
-    absorber = PrincipleAbsorber(bank)
+    absorber = PrincipleAbsorber(bank, abstraction_mode=LEGACY_HEURISTIC_ABSORPTION_MODE)
 
     absorbed = absorber.absorb(
         task=task,
         before_skill=before_skill,
         after_skill=after_skill,
         diagnosis=diagnosis,
-        revision=bm25_revision_engine(StaticLLMClient([VALID_SKILL_MARKDOWN])).revise(task, before_skill, diagnosis),
+        revision=bm25_revision_engine(
+            StaticLLMClient([VALID_STRUCTURED_REVISION_RESPONSE]), principle_limit=0
+        ).revise(
+            task, before_skill, diagnosis
+        ),
         before_eval=before_eval,
         after_eval=after_eval,
     )
@@ -1265,6 +1753,7 @@ def test_principle_absorber_keeps_task_anchors_out_of_bank_rule() -> None:
             'For graph tasks, keep edges with `to == "End"` while excluding `End` from JSON `nodes`.'
         ],
         summary="Terminal sentinel handling was too concrete.",
+        revision_warranted=True,
     )
     before_eval = PairedEvaluation(
         task=task,
@@ -1284,12 +1773,18 @@ def test_principle_absorber_keeps_task_anchors_out_of_bank_rule() -> None:
         utility=compute_utility(before_eval.no_skill, make_trace(skill_version="v2", success=True, tokens=900)),
     )
 
-    absorbed = PrincipleAbsorber(PrincipleBank([])).absorb(
+    absorbed = PrincipleAbsorber(
+        PrincipleBank([]), abstraction_mode=LEGACY_HEURISTIC_ABSORPTION_MODE
+    ).absorb(
         task=task,
         before_skill=before_skill,
         after_skill=after_skill,
         diagnosis=diagnosis,
-        revision=bm25_revision_engine(StaticLLMClient([VALID_SKILL_MARKDOWN])).revise(task, before_skill, diagnosis),
+        revision=bm25_revision_engine(
+            StaticLLMClient([VALID_STRUCTURED_REVISION_RESPONSE]), principle_limit=0
+        ).revise(
+            task, before_skill, diagnosis
+        ),
         before_eval=before_eval,
         after_eval=after_eval,
     )
@@ -1346,3 +1841,41 @@ def test_freeform_revision_omits_structured_principle_bank() -> None:
     assert "REVISION_TRACE_JSON" not in llm.calls[0]["prompt"]
     assert "predefined failure taxonomy" in llm.calls[0]["prompt"]
     assert "Do not regress other verifier checks" in llm.calls[0]["prompt"]
+
+
+def test_unstructured_revision_uses_dedicated_camera_ready_control_prompt() -> None:
+    task = make_task()
+    skill = Skill(
+        name="Brittle Skill",
+        purpose="Finish this swe-debug task quickly.",
+        when_to_use="Use for similar swe-debug tasks.",
+        procedure=["Run a fixed command."],
+        constraints=[],
+        version="v0",
+    )
+    direct_feedback = DiagnosisReport(
+        labels=[],
+        evidence=[
+            DiagnosisEvidence(
+                source="verifier",
+                snippet="The generated artifact failed the visible schema check.",
+                reason="Direct verifier-visible feedback.",
+            )
+        ],
+        causal_judgment="",
+        rewrite_targets=[],
+        summary="Raw verifier-visible feedback.",
+    )
+    llm = StaticLLMClient([VALID_SKILL_MARKDOWN])
+
+    candidate = UnstructuredLLMRevisionEngine(llm).revise(task, skill, direct_feedback)
+
+    prompt = llm.calls[0]["prompt"]
+    assert candidate.revised_skill.metadata["reviser"] == "llm_unstructured"
+    assert llm.calls[0]["purpose"] == "skill_revision_unstructured"
+    assert "Task family:" not in prompt
+    assert "predefined failure taxonomy" not in prompt
+    assert "Do not regress other verifier checks" not in prompt
+    assert "The generated artifact failed the visible schema check." in prompt
+    assert "Direct verifier-visible feedback." not in prompt
+    assert "Leakage-safe execution/verifier feedback" in prompt
